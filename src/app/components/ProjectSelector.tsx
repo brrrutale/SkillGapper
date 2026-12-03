@@ -1,6 +1,19 @@
 import { useState } from 'react';
 import { Plus, Trash2, Edit2, Check, X, Lock, Eye, EyeOff, Search } from 'lucide-react';
 import { KroteIcon } from './icons/KroteIcon';
+import { ServerUnavailableError } from '@/lib/dataProvider/azureProvider';
+
+/**
+ * Text fuer einen fehlgeschlagenen Server-Aufruf. Wichtig ist, dass ein
+ * Verbindungsproblem nie als "Falsches Passwort" oder als leere Liste
+ * erscheint — genau das hat echte Probleme bisher versteckt.
+ */
+function serverErrorText(e: unknown): string {
+  if (e instanceof ServerUnavailableError && e.status === 429) {
+    return 'Zu viele Versuche. Bitte in ein paar Minuten erneut versuchen.';
+  }
+  return 'Server nicht erreichbar. Bitte später erneut versuchen.';
+}
 
 interface Project {
   id: string;
@@ -12,13 +25,18 @@ interface Project {
 interface ProjectSelectorProps {
   projects: Project[];
   onSelectProject: (project: Project) => void;
-  onCreateProject: (name: string, password?: string) => void;
+  /** Wirft, wenn das Projekt nicht angelegt werden konnte. */
+  onCreateProject: (name: string, password?: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<boolean>;
   onUpdateProject: (projectId: string, name: string) => void;
+  /** `false` = Passwort falsch. Wirft bei Verbindungs-/Serverfehlern. */
   onValidatePassword: (projectId: string, password: string) => Promise<boolean>;
+  /** Die Projektliste konnte nicht geladen werden. */
+  loadError?: boolean;
+  onRetryLoad?: () => void;
 }
 
-export function ProjectSelector({ projects, onSelectProject, onCreateProject, onDeleteProject, onUpdateProject, onValidatePassword }: ProjectSelectorProps) {
+export function ProjectSelector({ projects, onSelectProject, onCreateProject, onDeleteProject, onUpdateProject, onValidatePassword, loadError, onRetryLoad }: ProjectSelectorProps) {
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectPassword, setNewProjectPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -33,7 +51,10 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
   const [passwordDialogProject, setPasswordDialogProject] = useState<Project | null>(null);
   const [passwordIntent, setPasswordIntent] = useState<'open' | 'delete'>('open');
   const [enteredPassword, setEnteredPassword] = useState('');
-  const [passwordError, setPasswordError] = useState(false);
+  // null = kein Fehler, sonst der anzuzeigende Text.
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [listError, setListError] = useState('');
+  const [creating, setCreating] = useState(false);
   const [showEnteredPassword, setShowEnteredPassword] = useState(false);
 
   // Delete confirmation dialog state
@@ -49,7 +70,7 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
     project.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
     const trimmedName = newProjectName.trim();
     if (!trimmedName) return;
 
@@ -63,7 +84,16 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
       return;
     }
 
-    onCreateProject(trimmedName, newProjectPassword.trim() || undefined);
+    setCreating(true);
+    try {
+      await onCreateProject(trimmedName, newProjectPassword.trim() || undefined);
+    } catch (e) {
+      // Formular offen lassen, damit nichts verloren geht.
+      setCreateError(`Projekt wurde nicht erstellt. ${serverErrorText(e)}`);
+      return;
+    } finally {
+      setCreating(false);
+    }
     setNewProjectName('');
     setNewProjectPassword('');
     setCreateError('');
@@ -75,7 +105,7 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
     setPasswordIntent(intent);
     setPasswordDialogProject(project);
     setEnteredPassword('');
-    setPasswordError(false);
+    setPasswordError(null);
   };
 
   const handleSelectProject = async (project: Project) => {
@@ -86,7 +116,14 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
     // Auch Projekte ohne Passwort brauchen ein Zugriffs-Token — die API gibt
     // Inhalte nur noch gegen ein gültiges Bearer-Token heraus. Für
     // ungeschützte Projekte stellt der Server es ohne Passwort aus.
-    const ok = await onValidatePassword(project.id, '');
+    setListError('');
+    let ok: boolean;
+    try {
+      ok = await onValidatePassword(project.id, '');
+    } catch (e) {
+      setListError(serverErrorText(e));
+      return;
+    }
     if (ok) {
       onSelectProject(project);
     } else {
@@ -125,7 +162,14 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
 
     setDeleting(true);
     setDeleteError('');
-    const authorized = await onValidatePassword(project.id, '');
+    let authorized: boolean;
+    try {
+      authorized = await onValidatePassword(project.id, '');
+    } catch (e) {
+      setDeleting(false);
+      setDeleteError(serverErrorText(e));
+      return;
+    }
     setDeleting(false);
     if (!authorized) {
       // Zwischenzeitlich geschuetzt worden — dann eben mit Passwort.
@@ -140,15 +184,21 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
     if (!passwordDialogProject) return;
 
     const project = passwordDialogProject;
-    const valid = await onValidatePassword(project.id, enteredPassword);
+    let valid: boolean;
+    try {
+      valid = await onValidatePassword(project.id, enteredPassword);
+    } catch (e) {
+      setPasswordError(serverErrorText(e));
+      return;
+    }
     if (!valid) {
-      setPasswordError(true);
+      setPasswordError('Falsches Passwort');
       return;
     }
 
     setPasswordDialogProject(null);
     setEnteredPassword('');
-    setPasswordError(false);
+    setPasswordError(null);
 
     if (passwordIntent === 'delete') {
       setDeleteDialogProject(project);
@@ -273,7 +323,8 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
                 <div className="flex flex-col sm:flex-row gap-2">
                   <button
                     onClick={handleCreate}
-                    className="bg-[#eee] relative rounded-[8px] overflow-clip w-full sm:w-auto cursor-pointer"
+                    disabled={creating}
+                    className="bg-[#eee] relative rounded-[8px] overflow-clip w-full sm:w-auto cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <div className="flex items-center justify-center px-[20px] py-[10px]">
                       <span className="font-medium text-[14px] text-black tracking-[0] leading-[20px]">Erstellen</span>
@@ -299,9 +350,27 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
             </div>
           )}
 
+          {listError && (
+            <p className="text-red-500 text-[14px] font-medium mb-4 text-center tracking-[0]">{listError}</p>
+          )}
+
           {/* Project List */}
           <div className="space-y-3 mb-6">
-            {projects.length === 0 ? (
+            {loadError ? (
+              <div className="text-center py-12 text-[#565656] space-y-4">
+                <p className="text-[16px] font-medium tracking-[0]">
+                  Server nicht erreichbar. Die Projekte konnten nicht geladen werden.
+                </p>
+                {onRetryLoad && (
+                  <button
+                    onClick={onRetryLoad}
+                    className="px-[20px] py-[10px] bg-black text-white rounded-[8px] hover:bg-gray-800 transition font-medium text-[14px] tracking-[0] cursor-pointer"
+                  >
+                    Erneut versuchen
+                  </button>
+                )}
+              </div>
+            ) : projects.length === 0 ? (
               <div className="text-center py-12 text-[#565656]">
                 <p className="text-[16px] font-medium tracking-[0]">Noch keine Projekte. Erstelle dein erstes Projekt, um loszulegen!</p>
               </div>
@@ -408,7 +477,7 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
                     value={enteredPassword}
                     onChange={(e) => {
                       setEnteredPassword(e.target.value);
-                      setPasswordError(false);
+                      setPasswordError(null);
                     }}
                     onKeyPress={(e) => e.key === 'Enter' && handlePasswordSubmit()}
                     placeholder="Passwort eingeben"
@@ -428,7 +497,7 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
                   </button>
                 </div>
                 {passwordError && (
-                  <p className="text-red-500 text-[14px] font-medium mt-2 tracking-[0]">Falsches Passwort</p>
+                  <p className="text-red-500 text-[14px] font-medium mt-2 tracking-[0]">{passwordError}</p>
                 )}
               </div>
 
@@ -447,7 +516,7 @@ export function ProjectSelector({ projects, onSelectProject, onCreateProject, on
                   onClick={() => {
                     setPasswordDialogProject(null);
                     setEnteredPassword('');
-                    setPasswordError(false);
+                    setPasswordError(null);
                     setPasswordIntent('open');
                   }}
                   className="flex-1 bg-gray-100 text-gray-700 py-3 rounded-[8px] hover:bg-gray-200 transition font-medium text-[14px] tracking-[0] cursor-pointer"

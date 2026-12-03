@@ -35,6 +35,19 @@ export class UnauthorizedError extends Error {
   }
 }
 
+/**
+ * Wird geworfen, wenn der Server nicht erreichbar ist oder mit einem Fehler
+ * antwortet (Netzwerk, CORS, 5xx, 429). Die UI muss das vom Fall "falsches
+ * Passwort" unterscheiden koennen — frueher wurde beides als "Falsches
+ * Passwort" bzw. als leere Projektliste angezeigt.
+ */
+export class ServerUnavailableError extends Error {
+  constructor(public status?: number) {
+    super(status ? `server error ${status}` : 'server unreachable');
+    this.name = 'ServerUnavailableError';
+  }
+}
+
 const TOKEN_PREFIX = 'sg_token:';
 
 /**
@@ -109,11 +122,22 @@ export function createAzureProvider(config: AzureConfig): DataProvider {
       if (token) headers['Authorization'] = `Bearer ${token}`;
     }
 
-    const res = await fetch(buildUrl(path), { ...init, headers });
+    let res: Response;
+    try {
+      res = await fetch(buildUrl(path), { ...init, headers });
+    } catch {
+      // fetch wirft nur, wenn gar keine Antwort ankommt: offline, DNS,
+      // oder vom Browser blockiert (CORS).
+      throw new ServerUnavailableError();
+    }
 
     if (res.status === 401 && opts.projectId) {
       clearToken(opts.projectId);
       throw new UnauthorizedError(opts.projectId);
+    }
+
+    if (res.status === 429 || res.status >= 500) {
+      throw new ServerUnavailableError(res.status);
     }
 
     if (!res.ok) {
@@ -213,18 +237,17 @@ export function createAzureProvider(config: AzureConfig): DataProvider {
      *
      * Auch fuer Projekte ohne Passwort noetig — dann einfach mit leerem
      * String aufrufen. Der Server entscheidet, ob er ein Token ausgibt.
+     *
+     * `false` heisst ausschliesslich: der Server hat das Passwort abgelehnt.
+     * Verbindungs- und Serverfehler werfen ServerUnavailableError.
      */
     async validatePassword(projectId: string, password: string): Promise<boolean> {
-      try {
-        const { valid, token } = await call<{ valid: boolean; token?: string }>(
-          `projects/${projectId}/validate-password`,
-          { method: 'POST', body: JSON.stringify({ password }) }
-        );
-        if (valid && token) writeToken(projectId, token);
-        return !!valid;
-      } catch {
-        return false;
-      }
+      const { valid, token } = await call<{ valid: boolean; token?: string }>(
+        `projects/${projectId}/validate-password`,
+        { method: 'POST', body: JSON.stringify({ password }) }
+      );
+      if (valid && token) writeToken(projectId, token);
+      return !!valid;
     },
 
     // ===== TEMPLATE =====

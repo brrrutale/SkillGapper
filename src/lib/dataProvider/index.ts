@@ -6,7 +6,7 @@ import type { DataProvider } from './types';
 export type { DataProvider, Project, User, Skill, Evaluation, Template, RatingLevel, DisplaySettings } from './types';
 
 // Session-Handling (Zugriffs-Token pro Projekt)
-export { clearToken, clearAllTokens, UnauthorizedError } from './azureProvider';
+export { clearToken, clearAllTokens, UnauthorizedError, ServerUnavailableError } from './azureProvider';
 
 /**
  * Erstellt den DataProvider basierend auf der Konfiguration in config.ts
