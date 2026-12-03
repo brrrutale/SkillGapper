@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip } from 'recharts';
 import { Plus, Trash2, Users, Settings, BarChart3, X, GripVertical, CheckCircle2, FolderOpen, ChevronDown, Info, Download, ClipboardList } from 'lucide-react';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
@@ -162,6 +162,7 @@ const COLORS = [
 export default function App() {
   const [currentProject, setCurrentProject] = useState<Project | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsLoadError, setProjectsLoadError] = useState(false);
   const [activeTab, setActiveTab] = useState<'evaluation' | 'results' | 'export'>('evaluation');
   const [showSettings, setShowSettings] = useState(false);
   const [resultsView, setResultsView] = useState<'individual' | 'global'>('individual');
@@ -248,12 +249,13 @@ export default function App() {
   }, [saveStatus]);
 
   // Load projects on mount and restore last session
-  useEffect(() => {
-    const loadProjects = async () => {
+  const loadProjects = useCallback(async (restoreSession: boolean) => {
       try {
         const projectsData = await dataProvider.getProjects();
         setProjects(projectsData);
+        setProjectsLoadError(false);
         setIsOnline(true);
+        if (!restoreSession) return;
 
         // Restore last selected project from localStorage
         const lastProjectId = localStorage.getItem('lastSelectedProjectId');
@@ -275,14 +277,19 @@ export default function App() {
           setActiveTab(lastTab);
         }
       } catch (error) {
-        console.log('Could not load projects, working in offline mode:', error);
+        // Nicht still eine leere Liste zeigen — das sah aus, als waeren alle
+        // Projekte geloescht. Die Auswahl zeigt stattdessen einen Fehler mit
+        // "Erneut versuchen".
+        console.log('Could not load projects:', error);
         setProjects([]);
+        setProjectsLoadError(true);
         setIsOnline(false);
       }
-    };
-
-    loadProjects();
   }, []);
+
+  useEffect(() => {
+    loadProjects(true);
+  }, [loadProjects]);
 
   // Save active tab to localStorage when it changes
   useEffect(() => {
@@ -616,32 +623,22 @@ export default function App() {
   // }, [isOnline, currentProject, showSettings]);
 
   // Project management functions
-  const handleCreateProject = async (name: string, password?: string) => {
-    try {
-      const newProject = await dataProvider.createProject(name, password);
-      setProjects([...projects, newProject]);
-      setCurrentProject(newProject);
-    } catch (error) {
-      console.error('Error creating project:', error);
-      // Offline mode - create locally
-      const localProject: Project = {
-        id: Date.now().toString(),
-        name,
-        createdAt: new Date().toISOString()
-      };
-      setProjects([...projects, localProject]);
-      setCurrentProject(localProject);
-    }
+  /**
+   * Wirft bei Fehlern, damit die Auswahl sie anzeigen kann. Frueher wurde
+   * bei einem Fehler still ein "Offline-Projekt" nur im Browser angelegt:
+   * Es sah aus wie gespeichert, existierte auf dem Server aber nie und war
+   * nach dem Neuladen weg.
+   */
+  const handleCreateProject = async (name: string, password?: string): Promise<void> => {
+    const newProject = await dataProvider.createProject(name, password);
+    setProjects([...projects, newProject]);
+    setCurrentProject(newProject);
   };
 
-  const handleValidatePassword = async (projectId: string, password: string): Promise<boolean> => {
-    try {
-      return await dataProvider.validatePassword(projectId, password);
-    } catch (error) {
-      console.error('Error validating password:', error);
-      return false;
-    }
-  };
+  // Fehler bewusst nicht schlucken: "Passwort falsch" (false) und "Server
+  // nicht erreichbar" (Exception) muessen unterscheidbar bleiben.
+  const handleValidatePassword = (projectId: string, password: string): Promise<boolean> =>
+    dataProvider.validatePassword(projectId, password);
 
   /**
    * Projekt verlassen und alle projektbezogenen Spuren im Browser entfernen.
@@ -759,6 +756,8 @@ export default function App() {
         onDeleteProject={handleDeleteProject}
         onUpdateProject={handleUpdateProject}
         onValidatePassword={handleValidatePassword}
+        loadError={projectsLoadError}
+        onRetryLoad={() => loadProjects(false)}
       />
     );
   }
