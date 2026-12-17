@@ -59,6 +59,68 @@ describe('getProjects / createProject', () => {
 describe('updateEvaluations', () => {
   const a = { evaluatorId: 'A', evaluatedUserId: 'X', skills: { s1: 3 } };
   const b = { evaluatorId: 'B', evaluatedUserId: 'X', skills: { s1: 1 } };
+  // So antwortet Azure, solange die neue API noch nicht ausgerollt ist.
+  const notDeployed = () => new Response('', { status: 404 });
+
+  it('sends only the changed evaluations to the per-evaluation endpoint', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith('/evaluations')) {
+        return new Response(JSON.stringify({ evaluations: [a, b, { evaluatorId: 'C', evaluatedUserId: 'X', skills: { s1: 2 } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: 'p1', evaluations: [{ ...a, skills: { s1: 1 } }, b] }), { status: 200, headers: { ETag: '"1"' } });
+    }));
+
+    const saved = await provider().updateEvaluations('p1', current =>
+      current.map(e => (e.evaluatorId === 'A' ? a : e))
+    );
+
+    const put = calls.find(c => c.init?.method === 'PUT')!;
+    expect(put.url).toBe('https://api.example/api/projects/p1/evaluations');
+    expect(JSON.parse(put.init!.body as string)).toEqual({ set: [a], remove: [] });
+    expect((put.init!.headers as Record<string, string>)['If-Match']).toBeUndefined();
+    // Antwort enthaelt auch, was andere inzwischen gespeichert haben
+    expect(saved.map(e => e.evaluatorId)).toEqual(['A', 'B', 'C']);
+    // Nie mehr die komplette Liste auf das Projekt-Dokument
+    expect(calls.some(c => c.init?.method === 'PUT' && c.url.endsWith('/projects/p1'))).toBe(false);
+  });
+
+  it('sends removals for evaluations that were reset', async () => {
+    let body: unknown = null;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/evaluations')) {
+        body = JSON.parse(init!.body as string);
+        return new Response(JSON.stringify({ evaluations: [b] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ evaluations: [a, b] }), { status: 200, headers: { ETag: '"1"' } });
+    }));
+    await provider().updateEvaluations('p1', current => current.filter(e => e.evaluatorId !== 'A'));
+    expect(body).toEqual({ set: [], remove: [{ evaluatorId: 'A', evaluatedUserId: 'X' }] });
+  });
+
+  it('falls back to the old whole-list save when the API does not know the endpoint yet', async () => {
+    const puts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/evaluations')) return notDeployed();
+      if (init?.method === 'PUT') {
+        puts.push(url);
+        return new Response('{}', { status: 200, headers: { ETag: '"2"' } });
+      }
+      return new Response(JSON.stringify({ evaluations: [b] }), { status: 200, headers: { ETag: '"1"' } });
+    }));
+    const saved = await provider().updateEvaluations('p1', current => [...current, a]);
+    expect(puts).toEqual(['https://api.example/api/projects/p1']);
+    expect(saved).toEqual([b, a]);
+  });
+
+  it('does not fall back on a real server error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/evaluations')) return new Response('{}', { status: 500 });
+      return new Response(JSON.stringify({ evaluations: [b] }), { status: 200, headers: { ETag: '"1"' } });
+    }));
+    await expect(provider().updateEvaluations('p1', c => [...c, a])).rejects.toBeInstanceOf(ServerUnavailableError);
+  });
 
   // Regression: zwei Personen bewerten gleichzeitig. Der 412-Retry hat einen
   // frischen ETag geholt, aber die veraltete Liste nochmals geschickt — und
@@ -67,7 +129,8 @@ describe('updateEvaluations', () => {
     const puts: unknown[] = [];
     let serverEvals = [b];
     let etag = '"1"';
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/evaluations')) return notDeployed();
       if (init?.method === 'PUT') {
         const ifMatch = (init.headers as Record<string, string>)['If-Match'];
         if (ifMatch !== etag) {
@@ -105,7 +168,8 @@ describe('updateEvaluations', () => {
 
   it('sends allowEmpty when the result is deliberately empty', async () => {
     let putBody: Record<string, unknown> | null = null;
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/evaluations')) return notDeployed();
       if (init?.method === 'PUT') {
         putBody = JSON.parse(init.body as string);
         return new Response('{}', { status: 200, headers: { ETag: '"2"' } });

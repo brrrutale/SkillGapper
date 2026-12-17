@@ -51,3 +51,29 @@ export function pruneToProject(
       return Object.keys(skills).length === Object.keys(e.skills).length ? e : { ...e, skills };
     });
 }
+
+const sameSkills = (a: Record<string, number>, b: Record<string, number>) => {
+  const ka = Object.keys(a || {});
+  return ka.length === Object.keys(b || {}).length && ka.every(k => k in b && a[k] === b[k]);
+};
+
+/**
+ * Was hat sich zwischen `before` und `after` geaendert? Nur das wird an den
+ * Server geschickt — jede Bewertung landet dort als eigenes Dokument, also
+ * beruehrt ein Speichern nie die Bewertungen anderer Personen.
+ */
+export function diffEvaluations(
+  before: Evaluation[],
+  after: Evaluation[]
+): { set: Evaluation[]; remove: Array<Pick<Evaluation, 'evaluatorId' | 'evaluatedUserId'>> } {
+  const beforeByKey = new Map(before.map(e => [keyOf(e), e]));
+  const afterKeys = new Set(after.map(keyOf));
+  const set = after.filter(e => {
+    const old = beforeByKey.get(keyOf(e));
+    return !old || !sameSkills(old.skills, e.skills);
+  });
+  const remove = before
+    .filter(e => !afterKeys.has(keyOf(e)))
+    .map(({ evaluatorId, evaluatedUserId }) => ({ evaluatorId, evaluatedUserId }));
+  return { set, remove };
+}
