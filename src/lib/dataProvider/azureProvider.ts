@@ -291,5 +291,44 @@ export function createAzureProvider(config: AzureConfig): DataProvider {
     async saveEvaluations(projectId: string, evaluations: Evaluation[]): Promise<void> {
       await patchProject(projectId, { evaluations });
     },
+
+    /**
+     * Read-modify-write auf den Bewertungen, die gerade auf dem Server liegen.
+     *
+     * saveEvaluations schickt die komplette Liste, die dieser Browser beim
+     * Laden gesehen hat. Bewerten mehrere Personen gleichzeitig, ueberschreibt
+     * jeder Speichern-Klick die Bewertungen aller anderen — der 412-Retry in
+     * patchProject holte zwar einen frischen ETag, schickte aber dieselbe
+     * veraltete Liste nochmals. Hier wird stattdessen der aktuelle Stand
+     * geholt, `mutate` darauf angewendet und mit genau diesem ETag
+     * geschrieben. Bei 412 beginnt alles von vorn mit frischen Daten.
+     */
+    async updateEvaluations(
+      projectId: string,
+      mutate: (current: Evaluation[]) => Evaluation[]
+    ): Promise<Evaluation[]> {
+      const MAX_ATTEMPTS = 5;
+      for (let attempt = 1; ; attempt++) {
+        const doc = await fetchProject(projectId);
+        const current = doc.evaluations || [];
+        const next = mutate(current);
+        const etag = etags.get(projectId);
+        try {
+          await call(`projects/${projectId}`, {
+            method: 'PUT',
+            // allowEmpty: `next` beruht auf dem frischen Serverstand, eine
+            // leere Liste ist hier also gewollt (z. B. letzte Bewertung
+            // zurueckgesetzt) und kein versehentliches Leeren.
+            body: JSON.stringify(next.length === 0 ? { evaluations: next, allowEmpty: true } : { evaluations: next }),
+            headers: etag ? { 'If-Match': etag } : {},
+          }, { projectId });
+          return next;
+        } catch (e) {
+          const status = (e as Error & { status?: number }).status;
+          if ((status === 412 || status === 428) && attempt < MAX_ATTEMPTS) continue;
+          throw e;
+        }
+      }
+    },
   };
 }
