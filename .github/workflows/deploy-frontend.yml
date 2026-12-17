@@ -23,7 +23,9 @@ name: Deploy Frontend (FTP)
 
 on:
   push:
-    branches: [main]
+    # main = echter Upload. Der Branch hier drunter nur zum Testen:
+    # ausserhalb von main ist es IMMER ein Probelauf (siehe dry-run unten).
+    branches: [main, claude/project-thread-k7pz5w]
     paths-ignore:
       - 'azure-functions/**'
       - '.github/workflows/deploy-functions.yml'
@@ -65,6 +67,14 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Modus anzeigen
+        run: |
+          if [ "${{ github.ref != 'refs/heads/main' || inputs.dry_run == true }}" = "true" ]; then
+            echo "::notice::PROBELAUF – es wird nichts hochgeladen"
+          else
+            echo "::notice::ECHTER UPLOAD von ${{ github.ref_name }}"
+          fi
+
       # Ohne Zielordner würde die Action ins FTP-Root schreiben.
       - name: Zielordner prüfen
         env:
@@ -85,5 +95,6 @@ jobs:
           protocol:   ${{ vars.FTP_PROTOCOL || 'ftps' }}
           local-dir:  ./dist/
           server-dir: ${{ vars.FTP_SERVER_DIR }}
-          dry-run:    ${{ inputs.dry_run || false }}
+          # Hochgeladen wird nur von main. Jeder andere Branch: Probelauf.
+          dry-run:    ${{ github.ref != 'refs/heads/main' || inputs.dry_run == true }}
           dangerous-clean-slate: false
