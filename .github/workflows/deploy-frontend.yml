@@ -1,0 +1,75 @@
+# Auto-Deploy des Frontends per FTP nach
+#   https://www.galaxus.ch/MWS/Release/Crea/SkillGapper/
+#
+# Wann läuft er?
+#   - automatisch bei jedem Push auf `main` (= was live gehen soll)
+#   - von Hand im Actions-Tab ("Run workflow"), mit Branch-Auswahl
+#     und optionalem Probelauf (dry run = nichts wird hochgeladen)
+#   `develop` deployt bewusst NICHT automatisch: dort landen auch
+#   halbfertige Sachen (z. B. offene PRs nach dem Merge).
+#
+# Zugangsdaten nie ins Repo. Unter Settings → Secrets and variables → Actions:
+#   Secrets:   FTP_SERVER, FTP_USERNAME, FTP_PASSWORD
+#   Variables: FTP_SERVER_DIR  (Zielordner auf dem FTP, endet mit "/")
+#              FTP_PROTOCOL    (optional: ftp | ftps | ftps-legacy, Default ftps)
+#              FTP_PORT        (optional, Default 21)
+#
+# Die Dateinamen sind fix (vite.config.ts), es wird also nur überschrieben.
+# Gelöscht wird auf dem Server nichts. Akamai cached ~20 min.
+name: Deploy Frontend (FTP)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'azure-functions/**'
+      - '.github/workflows/deploy-functions.yml'
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Probelauf: nur anzeigen, was hochgeladen würde'
+        type: boolean
+        default: false
+
+# Nie zwei Uploads gleichzeitig.
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload per FTP
+        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        with:
+          server:     ${{ secrets.FTP_SERVER }}
+          username:   ${{ secrets.FTP_USERNAME }}
+          password:   ${{ secrets.FTP_PASSWORD }}
+          protocol:   ${{ vars.FTP_PROTOCOL || 'ftps' }}
+          port:       ${{ vars.FTP_PORT || 21 }}
+          local-dir:  ./dist/
+          server-dir: ${{ vars.FTP_SERVER_DIR }}
+          dry-run:    ${{ inputs.dry_run || false }}
+          dangerous-clean-slate: false
