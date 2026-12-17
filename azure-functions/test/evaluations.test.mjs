@@ -13,71 +13,7 @@ const { issueToken } = await import('../src/lib/auth.js');
 const { projectByIdHandler, evaluationsHandler } = await import('../src/index.js');
 const { evalPartition } = await import('../src/lib/evaluations.js');
 
-// ── In-Memory-Cosmos ───────────────────────────────────────────────────────
-function fakeContainer() {
-    const store = new Map(); // `${pk}|${id}` → doc
-    let etagCounter = 0;
-    const key = (pk, id) => `${pk}|${id}`;
-    const clone = d => JSON.parse(JSON.stringify(d));
-    const write = (doc) => {
-        const stored = { ...clone(doc), _etag: `"e${++etagCounter}"` };
-        store.set(key(doc.TeamId, doc.id), stored);
-        return { resource: clone(stored) };
-    };
-    return {
-        store,
-        item(id, pk) {
-            return {
-                async read() {
-                    const d = store.get(key(pk, id));
-                    return { resource: d ? clone(d) : undefined };
-                }
-            };
-        },
-        items: {
-            async create(doc) { return write(doc); },
-            async upsert(doc, opts = {}) {
-                const cond = opts.accessCondition;
-                if (cond && cond.type === 'IfMatch') {
-                    const cur = store.get(key(doc.TeamId, doc.id));
-                    if (!cur || cur._etag !== cond.condition) {
-                        const e = new Error('precondition failed'); e.code = 412; throw e;
-                    }
-                }
-                return write(doc);
-            },
-            query(_spec, { partitionKey }) {
-                return {
-                    async fetchAll() {
-                        const resources = [...store.values()]
-                            .filter(d => d.TeamId === partitionKey).map(clone);
-                        return { resources };
-                    }
-                };
-            }
-        }
-    };
-}
-
-// ── Helfer ─────────────────────────────────────────────────────────────────
-const ctx = { log() {}, error() {}, warn() {}, info() {} };
-
-function req(method, id, { body, headers = {} } = {}) {
-    const h = new Map(Object.entries({
-        authorization: `Bearer ${issueToken(id)}`,
-        ...Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]))
-    }));
-    return {
-        method,
-        params: { id },
-        headers: { get: k => h.get(k.toLowerCase()) ?? null },
-        text: async () => (body === undefined ? '' : JSON.stringify(body))
-    };
-}
-
-const ev = (evaluatorId, evaluatedUserId, skills) => ({ evaluatorId, evaluatedUserId, skills });
-const sortEv = list => [...list].sort((a, b) =>
-    (a.evaluatorId + a.evaluatedUserId).localeCompare(b.evaluatorId + b.evaluatedUserId));
+const { fakeContainer, ctx, req, ev, sortEv } = await import('./helpers.mjs');
 
 let container;
 const PID = 'p1';

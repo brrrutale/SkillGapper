@@ -3,7 +3,11 @@ import { createAzureProvider } from './azureProvider';
 import type { DataProvider } from './types';
 
 // Re-export types
-export type { DataProvider, Project, User, Skill, Evaluation, Template, RatingLevel, DisplaySettings } from './types';
+export type {
+  DataProvider, Project, User, Skill, Evaluation, Template, RatingLevel, DisplaySettings,
+  HistoryEntry, EvaluationHistoryEntry, ProjectHistoryEntry, HistoryPage, HistorySnapshot,
+  EvaluationDifference, RestoreRequest, RestoreResult, ProjectChangeSummary
+} from './types';
 
 // Session-Handling (Zugriffs-Token pro Projekt)
 export { clearToken, clearAllTokens, UnauthorizedError, ServerUnavailableError } from './azureProvider';

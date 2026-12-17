@@ -25,6 +25,9 @@
  *   PUT    /api/projects/{id}                       → Update            [Token + If-Match]
  *   DELETE /api/projects/{id}                       → Soft-Delete       [Token]
  *   PUT    /api/projects/{id}/evaluations           → Bewertungen einzeln speichern [Token]
+ *   GET    /api/projects/{id}/history               → Versionsverlauf (neueste zuerst) [Token]
+ *   GET    /api/projects/{id}/history/snapshot?at=  → Bewertungen zu einem Zeitpunkt [Token]
+ *   POST   /api/projects/{id}/history/restore       → Frueheren Stand wiederherstellen [Token]
  *   POST   /api/projects/{id}/validate-password     → Passwort → Token
  *
  * Autorisierung: Projekt-gebundenes HMAC-Token (8h) aus validate-password.
@@ -48,8 +51,12 @@ import {
 import { audit } from './lib/audit.js';
 import {
     loadOverlay, mergeEvaluations, validateEvaluationChanges,
-    applyEvaluationChanges, syncLegacyWrite
+    applyEvaluationChanges, syncLegacyWrite, pairKey
 } from './lib/evaluations.js';
+import {
+    evaluationEntries, projectEntry, recordHistory, loadHistory, publicEntry,
+    evaluationsAt, diffStates, changesToReach, planProjectRestore, sameJson, HISTORY_LIMITS
+} from './lib/history.js';
 
 function newProjectId() {
     return crypto.randomUUID();
@@ -224,18 +231,34 @@ export async function projectByIdHandler(request, context) {
                 next.password = body.password ? hashPassword(body.password) : null;
             }
 
+            // Stand vorher fuer den Verlauf (nur noetig, wenn Bewertungen mitkommen).
+            const overlayBefore = Array.isArray(body.evaluations) ? await loadOverlay(container, id) : null;
+
             const { resource } = await container.items.upsert(next, {
                 accessCondition: { type: 'IfMatch', condition: ifMatch }
             });
 
             // Alter Client hat die ganze Liste geschickt: echte Aenderungen
             // an Paaren, die schon einzeln gespeichert sind, nachziehen.
-            let overlay = await loadOverlay(container, id);
+            let overlay = overlayBefore || await loadOverlay(container, id);
             if (Array.isArray(body.evaluations)) {
                 const synced = await syncLegacyWrite(
                     container, id, existing.evaluations || [], body.evaluations, overlay);
                 if (synced.length > 0) overlay = await loadOverlay(container, id);
             }
+
+            const history = [];
+            const pEntry = projectEntry(id, existing, resource, {
+                source: 'save', passwordChanged: body.password !== undefined
+            });
+            if (pEntry) history.push(pEntry);
+            if (overlayBefore) {
+                history.push(...evaluationEntries(id,
+                    mergeEvaluations(existing.evaluations || [], overlayBefore),
+                    mergeEvaluations(resource.evaluations || [], overlay),
+                    { source: 'legacy' }));
+            }
+            await recordHistory(container, context, history);
             audit(context, request, 'project.update', {
                 project: id,
                 users: String((resource.users || []).length),
@@ -258,6 +281,9 @@ export async function projectByIdHandler(request, context) {
                 deletedAt: Date.now(),
                 updatedAt: Date.now()
             });
+            await recordHistory(container, context, [
+                projectEntry(id, existing, existing, { source: 'save', deleted: true })
+            ]);
             audit(context, request, 'project.delete', { project: id, name: existing.name });
             return emptyResponse(request, 204);
         }
@@ -300,8 +326,7 @@ export async function evaluationsHandler(request, context) {
             return jsonResponse(request, 404, { error: 'not found' });
         }
 
-        const before = await loadOverlay(container, id);
-        await applyEvaluationChanges(container, id, changes, before);
+        const evaluations = await saveEvaluationChanges(container, context, project, changes, { source: 'save' });
         audit(context, request, 'evaluations.update', {
             project: id,
             set: String(changes.set.length),
@@ -309,15 +334,205 @@ export async function evaluationsHandler(request, context) {
         });
 
         // Frischer Gesamtstand zurueck — inkl. dem, was andere gespeichert haben.
-        const overlay = await loadOverlay(container, id);
-        return jsonResponse(request, 200, {
-            evaluations: mergeEvaluations(project.evaluations || [], overlay)
-        });
+        return jsonResponse(request, 200, { evaluations });
     } catch (e) {
         if (e instanceof ValidationError) return jsonResponse(request, 400, { error: e.message });
         if (e.code === 404) return jsonResponse(request, 404, { error: 'not found' });
         return fail(request, context, 'projectEvaluations ' + request.method, e);
     }
+}
+
+/**
+ * Schreibt Bewertungsaenderungen als Overlay-Dokumente und haelt sie im
+ * Verlauf fest. Liefert den frischen Gesamtstand.
+ */
+async function saveEvaluationChanges(container, context, project, changes, meta) {
+    const id = project.id;
+    const before = await loadOverlay(container, id);
+    const written = await applyEvaluationChanges(container, id, changes, before);
+    const overlay = await loadOverlay(container, id);
+    const now = mergeEvaluations(project.evaluations || [], overlay);
+    // Nur die Paare dieses Requests — was andere gleichzeitig speichern,
+    // landet in deren eigenen Eintraegen.
+    const mine = new Set(written.map(d => pairKey(d.evaluatorId, d.evaluatedUserId)));
+    const after = mergeEvaluations(project.evaluations || [], [
+        ...before.filter(d => !mine.has(pairKey(d.evaluatorId, d.evaluatedUserId))),
+        ...written
+    ]);
+    await recordHistory(container, context, evaluationEntries(id,
+        mergeEvaluations(project.evaluations || [], before), after, meta, mine));
+    return now;
+}
+
+// ── projects/{id}/history — Versionsverlauf ────────────────────────────────
+// GET              → Eintraege, neueste zuerst (?limit=, ?before=<ms> zum Blaettern)
+// GET  /snapshot   → Bewertungen zum Zeitpunkt ?at=<ms> und was seither anders ist
+// POST /restore    → { entryId } oder { at, pairs?: [{evaluatorId, evaluatedUserId}] }
+app.http('projectHistory', {
+    methods: ['GET', 'POST', 'OPTIONS'],
+    route: 'projects/{id}/history/{action?}',
+    authLevel: 'anonymous',
+    handler: historyHandler
+});
+
+function queryParam(request, name) {
+    const q = request.query;
+    if (!q) return null;
+    return typeof q.get === 'function' ? q.get(name) : q[name] ?? null;
+}
+
+function parseTime(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) throw new ValidationError('at must be a unix timestamp in ms');
+    return n;
+}
+
+export async function historyHandler(request, context) {
+    if (request.method === 'OPTIONS') return preflightResponse(request);
+    const id = request.params.id;
+    const action = request.params.action || '';
+    if (!requireToken(request, id)) {
+        return jsonResponse(request, 401, { error: 'unauthorized' });
+    }
+    const container = getContainer();
+    try {
+        const { resource: project } = await container.item(id, TEAM_ID).read();
+        if (!project || project.deletedAt) {
+            return jsonResponse(request, 404, { error: 'not found' });
+        }
+
+        if (request.method === 'GET' && action === '') {
+            const limitRaw = Number(queryParam(request, 'limit') || HISTORY_LIMITS.pageSize);
+            const limit = Math.max(1, Math.min(HISTORY_LIMITS.maxPageSize, Number.isFinite(limitRaw) ? limitRaw : HISTORY_LIMITS.pageSize));
+            const beforeRaw = queryParam(request, 'before');
+            const all = await loadHistory(container, id);
+            const newestFirst = all.slice().reverse();
+            const start = beforeRaw ? newestFirst.findIndex(e => e.id === beforeRaw) + 1 : 0;
+            const page = newestFirst.slice(Math.max(0, start), Math.max(0, start) + limit);
+            const hasMore = Math.max(0, start) + limit < newestFirst.length;
+            return jsonResponse(request, 200, {
+                entries: page.map(publicEntry),
+                nextCursor: hasMore ? page[page.length - 1].id : null,
+                since: all.length > 0 ? all[0].at : null
+            });
+        }
+
+        if (request.method === 'GET' && action === 'snapshot') {
+            const at = parseTime(queryParam(request, 'at'));
+            const [entries, overlay] = await Promise.all([loadHistory(container, id), loadOverlay(container, id)]);
+            const now = mergeEvaluations(project.evaluations || [], overlay);
+            const then = evaluationsAt(entries, now, at);
+            return jsonResponse(request, 200, {
+                at,
+                since: entries.length > 0 ? entries[0].at : null,
+                evaluations: then,
+                differences: diffStates(then, now)
+            });
+        }
+
+        if (request.method === 'POST' && action === 'restore') {
+            const body = await readJsonBody(request);
+            const result = await restore(container, context, project, body || {});
+            audit(context, request, 'history.restore', {
+                project: id,
+                entry: body && body.entryId,
+                at: body && body.at,
+                restored: String(result.restored)
+            });
+            return jsonResponse(request, 200, result);
+        }
+
+        return jsonResponse(request, 405, { error: 'method not allowed' });
+    } catch (e) {
+        if (e instanceof ValidationError) return jsonResponse(request, 400, { error: e.message });
+        if (e.code === 404) return jsonResponse(request, 404, { error: 'not found' });
+        if (e.code === 412) return jsonResponse(request, 409, { error: 'project changed meanwhile, try again' });
+        return fail(request, context, 'projectHistory ' + request.method, e);
+    }
+}
+
+/**
+ * Wiederherstellen. Schreibt nur, was sich vom aktuellen Stand unterscheidet,
+ * und nur fuer die gewaehlten Paare — alles andere bleibt, wie es ist.
+ */
+async function restore(container, context, project, body) {
+    const id = project.id;
+    const entries = await loadHistory(container, id);
+    const overlay = await loadOverlay(container, id);
+    const now = mergeEvaluations(project.evaluations || [], overlay);
+    const nowByPair = new Map(now.map(e => [pairKey(e.evaluatorId, e.evaluatedUserId), e.skills || {}]));
+
+    let targets = [];
+    let projectPatch = null;
+    let restoredFrom;
+
+    if (body.entryId != null) {
+        if (typeof body.entryId !== 'string') throw new ValidationError('entryId must be a string');
+        const entry = entries.find(e => e.id === body.entryId);
+        if (!entry) {
+            const err = new Error('entry not found'); err.code = 404; throw err;
+        }
+        restoredFrom = entry.id;
+        if (entry.kind === 'evaluation') {
+            targets = [{ evaluatorId: entry.evaluatorId, evaluatedUserId: entry.evaluatedUserId, skills: entry.before }];
+        } else {
+            projectPatch = planProjectRestore(entry, project);
+            // Kommen Personen zurueck, auch ihre Bewertungen vom Moment
+            // davor — aber nur fuer Paare, die es aktuell nicht gibt.
+            const before = new Set((entry.changes?.users?.before || []).map(u => u.id));
+            const current = new Set((project.users || []).map(u => u.id));
+            const returning = new Set([...before].filter(u => !current.has(u)));
+            if (projectPatch && projectPatch.users && returning.size > 0) {
+                const then = evaluationsAt(entries, now, entry.at - 1);
+                targets = then.filter(e =>
+                    (returning.has(e.evaluatorId) || returning.has(e.evaluatedUserId))
+                    && !nowByPair.has(pairKey(e.evaluatorId, e.evaluatedUserId)));
+            }
+        }
+    } else if (body.at != null) {
+        const at = parseTime(body.at);
+        restoredFrom = `at:${at}`;
+        const then = evaluationsAt(entries, now, at);
+        let diffs = diffStates(then, now);
+        if (body.pairs != null) {
+            if (!Array.isArray(body.pairs)) throw new ValidationError('pairs must be an array');
+            const wanted = new Set(body.pairs.map(p => pairKey(p && p.evaluatorId, p && p.evaluatedUserId)));
+            diffs = diffs.filter(d => wanted.has(pairKey(d.evaluatorId, d.evaluatedUserId)));
+        }
+        targets = diffs.map(d => ({ evaluatorId: d.evaluatorId, evaluatedUserId: d.evaluatedUserId, skills: d.then }));
+    } else {
+        throw new ValidationError('entryId or at required');
+    }
+
+    // Nur echte Unterschiede schreiben.
+    targets = targets.filter(t => {
+        const cur = nowByPair.get(pairKey(t.evaluatorId, t.evaluatedUserId));
+        return !sameJson(cur ?? null, t.skills ?? null);
+    });
+
+    let updatedProject = project;
+    if (projectPatch) {
+        const next = { ...project, ...projectPatch, updatedAt: Date.now() };
+        const { resource } = await container.items.upsert(next, {
+            accessCondition: { type: 'IfMatch', condition: project._etag }
+        });
+        updatedProject = resource;
+        const pEntry = projectEntry(id, project, resource, { source: 'restore', restoredFrom });
+        await recordHistory(container, context, pEntry ? [pEntry] : []);
+    }
+
+    let evaluations = now;
+    if (targets.length > 0) {
+        evaluations = await saveEvaluationChanges(container, context, updatedProject,
+            changesToReach(targets), { source: 'restore', restoredFrom });
+    }
+
+    const { password: _pw, _rid, _self, _attachments, evaluations: _ev, ...safeProject } = updatedProject;
+    return {
+        restored: targets.length + (projectPatch ? 1 : 0),
+        evaluations,
+        ...(projectPatch ? { project: { name: safeProject.name, users: safeProject.users, template: safeProject.template } } : {})
+    };
 }
 
 // ── Password validate → Token ──────────────────────────────────────────────

@@ -42,6 +42,78 @@ export interface Template {
   displaySettings?: DisplaySettings;
 }
 
+// ===== Versionsverlauf =====
+
+type Ref = { id: string; name: string };
+
+/** Kurzfassung einer Projektaenderung (Personen, Kompetenzen, Name). */
+export interface ProjectChangeSummary {
+  name?: { before: string | null; after: string | null };
+  usersAdded?: Ref[];
+  usersRemoved?: Ref[];
+  usersChanged?: Ref[];
+  skillsAdded?: Ref[];
+  skillsRemoved?: Ref[];
+  templateOther?: boolean;
+  passwordChanged?: boolean;
+  deleted?: boolean;
+}
+
+interface HistoryEntryBase {
+  id: string;
+  at: number; // Unix-ms
+  /** save = normal gespeichert, legacy = alter Browser, restore = wiederhergestellt */
+  source: 'save' | 'legacy' | 'restore';
+  restoredFrom?: string;
+}
+
+export interface EvaluationHistoryEntry extends HistoryEntryBase {
+  kind: 'evaluation';
+  evaluatorId: string;
+  evaluatedUserId: string;
+  /** null = es gab keine Bewertung */
+  before: Record<string, number> | null;
+  after: Record<string, number> | null;
+}
+
+export interface ProjectHistoryEntry extends HistoryEntryBase {
+  kind: 'project';
+  summary: ProjectChangeSummary;
+}
+
+export type HistoryEntry = EvaluationHistoryEntry | ProjectHistoryEntry;
+
+export interface HistoryPage {
+  entries: HistoryEntry[];
+  nextCursor: string | null;
+  /** Zeitpunkt des aeltesten Eintrags — davor ist nichts aufgezeichnet. */
+  since: number | null;
+}
+
+export interface EvaluationDifference {
+  evaluatorId: string;
+  evaluatedUserId: string;
+  then: Record<string, number> | null;
+  now: Record<string, number> | null;
+}
+
+export interface HistorySnapshot {
+  at: number;
+  since: number | null;
+  evaluations: Evaluation[];
+  differences: EvaluationDifference[];
+}
+
+export type RestoreRequest =
+  | { entryId: string }
+  | { at: number; pairs?: Array<{ evaluatorId: string; evaluatedUserId: string }> };
+
+export interface RestoreResult {
+  restored: number;
+  evaluations: Evaluation[];
+  project?: { name: string; users: User[]; template: Template };
+}
+
 // DataProvider Interface - kann von verschiedenen Backends implementiert werden
 export interface DataProvider {
   // Projekte
@@ -70,4 +142,9 @@ export interface DataProvider {
     projectId: string,
     mutate: (current: Evaluation[]) => Evaluation[]
   ): Promise<Evaluation[]>;
+
+  // Versionsverlauf
+  getHistory(projectId: string, opts?: { cursor?: string; limit?: number }): Promise<HistoryPage>;
+  getHistorySnapshot(projectId: string, at: number): Promise<HistorySnapshot>;
+  restoreHistory(projectId: string, request: RestoreRequest): Promise<RestoreResult>;
 }

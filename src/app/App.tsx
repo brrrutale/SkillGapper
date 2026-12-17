@@ -1,13 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip } from 'recharts';
-import { Plus, Trash2, Users, Settings, BarChart3, X, GripVertical, CheckCircle2, FolderOpen, ChevronDown, Info, Download, ClipboardList } from 'lucide-react';
+import { Plus, Trash2, Users, Settings, BarChart3, X, GripVertical, CheckCircle2, FolderOpen, ChevronDown, Info, Download, ClipboardList, History } from 'lucide-react';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import { ProjectSelector } from './components/ProjectSelector';
+import { VersionHistory } from './components/VersionHistory';
 import { applyLocalChanges, evaluationKey, pruneToProject } from '@/lib/evaluationMerge';
 import jsPDF from 'jspdf';
 import 'svg2pdf.js';
-import { dataProvider, clearAllTokens, UnauthorizedError, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel } from '@/lib/dataProvider';
+import { dataProvider, clearAllTokens, UnauthorizedError, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel, type RestoreResult } from '@/lib/dataProvider';
 
 // SVG Pfad für das Chart-Icon (war vorher in Figma-Import)
 const svgPaths = {
@@ -166,6 +167,7 @@ export default function App() {
   const [projectsLoadError, setProjectsLoadError] = useState(false);
   const [activeTab, setActiveTab] = useState<'evaluation' | 'results' | 'export'>('evaluation');
   const [showSettings, setShowSettings] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [resultsView, setResultsView] = useState<'individual' | 'global'>('individual');
   const [selectedUsersForExport, setSelectedUsersForExport] = useState<string[]>([]);
   const [includeGlobalOverview, setIncludeGlobalOverview] = useState(false);
@@ -729,6 +731,23 @@ export default function App() {
     } catch (error) {
       console.error('❌ Error during manual save:', error);
       setSaveStatus('error');
+    }
+  };
+
+  // Nach dem Zurückholen aus dem Versionsverlauf: Serverstand übernehmen,
+  // eigene noch nicht gespeicherte Bewertungen aber behalten.
+  const handleHistoryRestored = (result: RestoreResult) => {
+    setEvaluations(prev => applyLocalChanges(result.evaluations, prev, dirtyEvaluationKeysRef.current));
+    if (result.project) {
+      setUsers(result.project.users || []);
+      setTemplate({
+        ...result.project.template,
+        skills: result.project.template?.skills || [],
+        ratingLevels: result.project.template?.ratingLevels || [...DEFAULT_RATING_LEVELS],
+      });
+      if (currentProject && result.project.name && result.project.name !== currentProject.name) {
+        handleUpdateProject(currentProject.id, result.project.name);
+      }
     }
   };
 
@@ -2642,6 +2661,15 @@ export default function App() {
         </div>
       )}
 
+      <VersionHistory
+        open={showHistory}
+        onOpenChange={setShowHistory}
+        projectId={currentProject.id}
+        users={users}
+        skills={template.skills}
+        onRestored={handleHistoryRestored}
+      />
+
       {/* Settings Modal */}
       {showSettings && (
         <DndProvider backend={HTML5Backend}>
@@ -2954,6 +2982,28 @@ export default function App() {
                           />
                         </div>
                       ))}
+                    </div>
+                  </div>
+
+                  {/* Version History Section */}
+                  <div className="space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-2">
+                      <div>
+                        <h3 className="text-lg font-medium mb-2 lg:mb-4">Versionsverlauf</h3>
+                        <p className="text-sm text-gray-600">
+                          Jede gespeicherte Änderung ansehen und bei Bedarf zurückholen, einzeln oder für einen Zeitpunkt.
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => setShowHistory(true)}
+                        className="bg-[#eee] relative rounded-[8px] overflow-clip self-start cursor-pointer"
+                      >
+                        <div className="flex gap-2 items-center justify-center px-[16px] py-[10px]">
+                          <History className="w-4 h-4" />
+                          <span className="font-normal text-[16px] text-black tracking-[0.14px] leading-[20px] whitespace-nowrap">Verlauf öffnen</span>
+                        </div>
+                        <div aria-hidden="true" className="absolute border border-[rgba(0,0,0,0.05)] border-solid inset-0 pointer-events-none rounded-[8px]" />
+                      </button>
                     </div>
                   </div>
                 </div>
