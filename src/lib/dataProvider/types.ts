@@ -61,4 +61,13 @@ export interface DataProvider {
   // Evaluations
   getEvaluations(projectId: string): Promise<Evaluation[]>;
   saveEvaluations(projectId: string, evaluations: Evaluation[]): Promise<void>;
+  /**
+   * Wendet `mutate` auf den aktuellen Serverstand an und speichert das
+   * Ergebnis, ohne Bewertungen anderer Personen zu ueberschreiben.
+   * Liefert die gespeicherte Liste zurueck.
+   */
+  updateEvaluations(
+    projectId: string,
+    mutate: (current: Evaluation[]) => Evaluation[]
+  ): Promise<Evaluation[]>;
 }

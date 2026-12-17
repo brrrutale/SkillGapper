@@ -4,9 +4,10 @@ import { Plus, Trash2, Users, Settings, BarChart3, X, GripVertical, CheckCircle2
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import { ProjectSelector } from './components/ProjectSelector';
+import { applyLocalChanges, evaluationKey, pruneToProject } from '@/lib/evaluationMerge';
 import jsPDF from 'jspdf';
 import 'svg2pdf.js';
-import { dataProvider, clearAllTokens, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel } from '@/lib/dataProvider';
+import { dataProvider, clearAllTokens, UnauthorizedError, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel } from '@/lib/dataProvider';
 
 // SVG Pfad für das Chart-Icon (war vorher in Figma-Import)
 const svgPaths = {
@@ -185,7 +186,7 @@ export default function App() {
   const [currentEvaluatedId, setCurrentEvaluatedId] = useState<string | null>(null);
   const [hoveredRadarName, setHoveredRadarName] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [evaluationSaveStatus, setEvaluationSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [evaluationSaveStatus, setEvaluationSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error' | 'unauthorized'>('idle');
   const [isOnline, setIsOnline] = useState(true);
   const [showLegend, setShowLegend] = useState(false);
   const [isEvaluationCenterCollapsed, setIsEvaluationCenterCollapsed] = useState(false);
@@ -201,6 +202,9 @@ export default function App() {
   const templateRef = useRef(template);
   const usersRef = useRef(users);
   const evaluationsRef = useRef(evaluations);
+  // Bewertungen (Bewerter→Bewertete), die in diesem Browser seit dem letzten
+  // Speichern geaendert wurden. Nur diese gehen beim Speichern an den Server.
+  const dirtyEvaluationKeysRef = useRef<Set<string>>(new Set());
 
   // Keep refs in sync with state
   useEffect(() => {
@@ -383,6 +387,7 @@ export default function App() {
           setTemplate(finalTemplate);
           setUsers(usersData || []);
           setEvaluations(evaluationsData || []);
+          dirtyEvaluationKeysRef.current = new Set();
           console.log('✅ Loaded from server - Template:', finalTemplate.skills?.length || 0, 'skills, Users:', usersData?.length || 0, 'users');
 
           // Restore session state from localStorage (scoped per project)
@@ -705,11 +710,20 @@ export default function App() {
     console.log('📤 Saving', evaluations.length, 'evaluations');
 
     try {
-      await Promise.all([
-        dataProvider.saveTemplate(currentProject.id, template),
-        dataProvider.saveUsers(currentProject.id, users),
-        dataProvider.saveEvaluations(currentProject.id, evaluations)
-      ]);
+      // Nacheinander statt parallel: drei gleichzeitige PUTs auf dasselbe
+      // Dokument haben sich gegenseitig den ETag ungueltig gemacht.
+      await dataProvider.saveTemplate(currentProject.id, template);
+      await dataProvider.saveUsers(currentProject.id, users);
+      // Bewertungen nicht mehr als komplette lokale Liste schicken — das hat
+      // alles ueberschrieben, was andere seit dem Laden gespeichert hatten.
+      // Stattdessen den Serverstand nehmen, eigene Aenderungen darauf
+      // anwenden und Geloeschtes (Personen, Skills) entfernen.
+      const dirty = new Set(dirtyEvaluationKeysRef.current);
+      const saved = await dataProvider.updateEvaluations(currentProject.id, current =>
+        pruneToProject(applyLocalChanges(current, evaluationsRef.current, dirty), users, template)
+      );
+      dirty.forEach(k => dirtyEvaluationKeysRef.current.delete(k));
+      setEvaluations(prev => applyLocalChanges(saved, prev, dirtyEvaluationKeysRef.current));
       console.log('✅ All data saved successfully to database');
       setSaveStatus('saved');
     } catch (error) {
@@ -732,7 +746,31 @@ export default function App() {
       // zurückgespielt. Auf einem geteilten Rechner blieben damit fremde
       // Personendaten liegen. Die Absicherung übernimmt jetzt Cosmos
       // Continuous Backup (7 Tage Point-in-Time-Restore).
-      await dataProvider.saveEvaluations(currentProject.id, evaluations);
+      //
+      // Nicht mehr die komplette lokale Liste schicken: die stammte vom
+      // Zeitpunkt des Ladens und hat beim Speichern alle Bewertungen
+      // ueberschrieben, die andere inzwischen gespeichert hatten. Jetzt
+      // gehen nur die hier geaenderten Bewertungen auf den aktuellen
+      // Serverstand.
+      const dirty = new Set(dirtyEvaluationKeysRef.current);
+      const project = currentProject;
+      const save = () => dataProvider.updateEvaluations(project.id, current =>
+        applyLocalChanges(current, evaluationsRef.current, dirty)
+      );
+      let saved: Evaluation[];
+      try {
+        saved = await save();
+      } catch (e) {
+        // Das Token gilt 8h. Bei Projekten ohne Passwort still ein neues
+        // holen und nochmals speichern, statt die Bewertung zu verlieren.
+        if (!(e instanceof UnauthorizedError) || project.hasPassword) throw e;
+        if (!(await dataProvider.validatePassword(project.id, ''))) throw e;
+        saved = await save();
+      }
+      dirty.forEach(k => dirtyEvaluationKeysRef.current.delete(k));
+      // Serverstand uebernehmen (inkl. Bewertungen anderer), aber was hier
+      // waehrend des Speicherns schon wieder geaendert wurde, behalten.
+      setEvaluations(prev => applyLocalChanges(saved, prev, dirtyEvaluationKeysRef.current));
 
       setEvaluationSaveStatus('saved');
 
@@ -742,7 +780,9 @@ export default function App() {
       }, 2000);
     } catch (error) {
       console.error('❌ Error saving evaluation:', error);
-      setEvaluationSaveStatus('idle');
+      // Frueher stand hier 'idle': der Knopf sprang still zurueck und ein
+      // fehlgeschlagenes Speichern sah aus wie ein erfolgreiches.
+      setEvaluationSaveStatus(error instanceof UnauthorizedError ? 'unauthorized' : 'error');
     }
   };
 
@@ -916,6 +956,10 @@ export default function App() {
     }, 5000);
 
     const existingEval = getEvaluation(evaluatorId, evaluatedUserId);
+    dirtyEvaluationKeysRef.current.add(evaluationKey(evaluatorId, evaluatedUserId));
+    if (evaluationSaveStatus === 'error' || evaluationSaveStatus === 'unauthorized') {
+      setEvaluationSaveStatus('idle');
+    }
 
     let updatedEvaluations: Evaluation[];
 
@@ -983,6 +1027,7 @@ export default function App() {
       const updatedEvaluations = evaluations.filter(
         e => !(e.evaluatorId === evaluatorId && e.evaluatedUserId === evaluatedUserId)
       );
+      dirtyEvaluationKeysRef.current.add(evaluationKey(evaluatorId, evaluatedUserId));
       setEvaluations(updatedEvaluations);
     }
   };
@@ -1793,10 +1838,16 @@ export default function App() {
                   className={`flex items-center justify-center gap-2 px-6 py-3 text-white rounded-full transition disabled:cursor-not-allowed font-medium shadow-xl cursor-pointer ${
                     evaluationSaveStatus === 'saved'
                       ? 'bg-green-600 hover:bg-green-700'
-                      : 'bg-blue-600 hover:bg-blue-700 disabled:opacity-50'
+                      : evaluationSaveStatus === 'error' || evaluationSaveStatus === 'unauthorized'
+                        ? 'bg-red-600 hover:bg-red-700'
+                        : 'bg-blue-600 hover:bg-blue-700 disabled:opacity-50'
                   }`}
                 >
-                  {evaluationSaveStatus === 'saving' ? (
+                  {evaluationSaveStatus === 'error' ? (
+                    <>Nicht gespeichert – nochmals versuchen</>
+                  ) : evaluationSaveStatus === 'unauthorized' ? (
+                    <>Sitzung abgelaufen – Projekt neu öffnen</>
+                  ) : evaluationSaveStatus === 'saving' ? (
                     <>
                       <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
                       Speichert...
