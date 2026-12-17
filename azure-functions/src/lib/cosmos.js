@@ -14,6 +14,11 @@ import { CosmosClient } from '@azure/cosmos';
 
 let _container = null;
 
+/** Nur fuer Tests: einen In-Memory-Container einsetzen. */
+export function setContainerForTests(container) {
+    _container = container;
+}
+
 export function getContainer() {
     if (_container) return _container;
     const conn = process.env.COSMOS_CONNECTION_STRING;

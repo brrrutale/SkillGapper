@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyLocalChanges, evaluationKey, pruneToProject } from './evaluationMerge';
+import { applyLocalChanges, diffEvaluations, evaluationKey, pruneToProject } from './evaluationMerge';
 
 const ev = (evaluatorId: string, evaluatedUserId: string, skills: Record<string, number>) =>
   ({ evaluatorId, evaluatedUserId, skills });
@@ -35,5 +35,26 @@ describe('pruneToProject', () => {
       template
     );
     expect(result).toEqual([ev('A', 'X', { s1: 1 })]);
+  });
+});
+
+describe('diffEvaluations', () => {
+  it('returns only new or changed evaluations and the removed pairs', () => {
+    const before = [ev('A', 'X', { s1: 1 }), ev('B', 'X', { s1: 2 }), ev('C', 'X', { s1: 3 })];
+    const after = [ev('A', 'X', { s1: 1 }), ev('B', 'X', { s1: 4 }), ev('D', 'X', { s1: 5 })];
+    expect(diffEvaluations(before, after)).toEqual({
+      set: [ev('B', 'X', { s1: 4 }), ev('D', 'X', { s1: 5 })],
+      remove: [{ evaluatorId: 'C', evaluatedUserId: 'X' }],
+    });
+  });
+
+  it('ignores key order inside skills', () => {
+    expect(diffEvaluations([ev('A', 'X', { s1: 1, s2: 2 })], [ev('A', 'X', { s2: 2, s1: 1 })]))
+      .toEqual({ set: [], remove: [] });
+  });
+
+  it('treats a removed skill as a change', () => {
+    expect(diffEvaluations([ev('A', 'X', { s1: 1, s2: 2 })], [ev('A', 'X', { s1: 1 })]).set)
+      .toEqual([ev('A', 'X', { s1: 1 })]);
   });
 });

@@ -10,6 +10,9 @@
  *     template: { skills, targetValues, ratingLevels, displaySettings },
  *     users: [ { id, name, color, disabledSkills, orderIndex } ],
  *     evaluations: [ { evaluatorId, evaluatedUserId, skills: { [skillId]: rating } } ],
+ *                                   — Altbestand. Wird nur noch vom alten PUT-Weg
+ *                                     geschrieben; neue Bewertungen liegen als
+ *                                     eigene Dokumente daneben (lib/evaluations.js).
  *     createdAt: number,            — Unix-ms
  *     updatedAt: number,
  *     deletedAt?: number            — Soft-Delete-Marker
@@ -21,6 +24,7 @@
  *   GET    /api/projects/{id}                       → Volles Dokument  [Token]
  *   PUT    /api/projects/{id}                       → Update            [Token + If-Match]
  *   DELETE /api/projects/{id}                       → Soft-Delete       [Token]
+ *   PUT    /api/projects/{id}/evaluations           → Bewertungen einzeln speichern [Token]
  *   POST   /api/projects/{id}/validate-password     → Passwort → Token
  *
  * Autorisierung: Projekt-gebundenes HMAC-Token (8h) aus validate-password.
@@ -42,6 +46,10 @@ import {
     readJsonBody, validateProjectFields, guardAgainstWipe, ValidationError
 } from './lib/validate.js';
 import { audit } from './lib/audit.js';
+import {
+    loadOverlay, mergeEvaluations, validateEvaluationChanges,
+    applyEvaluationChanges, syncLegacyWrite
+} from './lib/evaluations.js';
 
 function newProjectId() {
     return crypto.randomUUID();
@@ -57,10 +65,19 @@ function projectMeta(doc) {
     };
 }
 
-/** Entfernt Felder, die nie an einen Client gehen duerfen. */
-function sanitizeProject(doc) {
+/**
+ * Entfernt Felder, die nie an einen Client gehen duerfen, und legt die
+ * einzeln gespeicherten Bewertungen ueber die eingebetteten. Der Client
+ * sieht weiterhin genau ein `evaluations`-Array — alte Frontends merken
+ * vom neuen Speicherort nichts.
+ */
+function sanitizeProject(doc, overlayDocs = []) {
     const { password, _rid, _self, _attachments, ...safe } = doc;
-    return { ...safe, hasPassword: password != null && password !== '' };
+    return {
+        ...safe,
+        evaluations: mergeEvaluations(doc.evaluations || [], overlayDocs),
+        hasPassword: password != null && password !== ''
+    };
 }
 
 /** Einheitliche Fehlerantwort — nie interne Details nach aussen. */
@@ -147,101 +164,161 @@ app.http('projectById', {
     methods: ['GET', 'PUT', 'DELETE', 'OPTIONS'],
     route: 'projects/{id}',
     authLevel: 'anonymous',
-    handler: async (request, context) => {
-        if (request.method === 'OPTIONS') return preflightResponse(request);
-        const id = request.params.id;
-        const container = getContainer();
-
-        // Jeder Zugriff auf Projektinhalte braucht ein gueltiges,
-        // projekt-gebundenes Token aus validate-password.
-        if (!requireToken(request, id)) {
-            return jsonResponse(request, 401, { error: 'unauthorized' });
-        }
-
-        try {
-            if (request.method === 'GET') {
-                const { resource } = await container.item(id, TEAM_ID).read();
-                if (!resource || resource.deletedAt) {
-                    return jsonResponse(request, 404, { error: 'not found' });
-                }
-                // ETag mitgeben, damit der Client ihn beim PUT zurueckschicken kann.
-                const res = jsonResponse(request, 200, sanitizeProject(resource));
-                res.headers.ETag = resource._etag;
-                return res;
-            }
-
-            if (request.method === 'PUT') {
-                const body = await readJsonBody(request);
-                validateProjectFields(body);
-
-                const ifMatch = request.headers.get('if-match');
-                if (!ifMatch) {
-                    return jsonResponse(request, 428, {
-                        error: 'If-Match header required — GET the project first and echo its ETag'
-                    });
-                }
-
-                const { resource: existing } = await container.item(id, TEAM_ID).read();
-                if (!existing || existing.deletedAt) {
-                    return jsonResponse(request, 404, { error: 'not found' });
-                }
-
-                guardAgainstWipe(body, existing);
-
-                const next = {
-                    ...existing,
-                    name:        body.name        != null ? String(body.name)  : existing.name,
-                    template:    body.template    != null ? body.template      : existing.template,
-                    users:       body.users       != null ? body.users         : existing.users,
-                    evaluations: body.evaluations != null ? body.evaluations   : existing.evaluations,
-                    updatedAt:   Date.now()
-                };
-
-                // Passwort nur anfassen, wenn es explizit mitgeschickt wurde —
-                // und dann immer gehasht ablegen.
-                if (body.password !== undefined) {
-                    next.password = body.password ? hashPassword(body.password) : null;
-                }
-
-                const { resource } = await container.items.upsert(next, {
-                    accessCondition: { type: 'IfMatch', condition: ifMatch }
-                });
-                audit(context, request, 'project.update', {
-                    project: id,
-                    users: String((resource.users || []).length),
-                    passwordChanged: body.password !== undefined ? 'yes' : 'no'
-                });
-                const res = jsonResponse(request, 200, sanitizeProject(resource));
-                res.headers.ETag = resource._etag;
-                return res;
-            }
-
-            if (request.method === 'DELETE') {
-                // Soft-Delete: das Dokument bleibt erhalten und faellt nur aus
-                // der Liste. Zusammen mit Cosmos Continuous Backup (7 Tage
-                // Point-in-Time-Restore) gibt es damit zwei unabhaengige Wege
-                // zurueck.
-                const { resource: existing } = await container.item(id, TEAM_ID).read();
-                if (!existing || existing.deletedAt) return emptyResponse(request, 204);
-                await container.items.upsert({
-                    ...existing,
-                    deletedAt: Date.now(),
-                    updatedAt: Date.now()
-                });
-                audit(context, request, 'project.delete', { project: id, name: existing.name });
-                return emptyResponse(request, 204);
-            }
-
-            return jsonResponse(request, 405, { error: 'method not allowed' });
-        } catch (e) {
-            if (e instanceof ValidationError) return jsonResponse(request, 400, { error: e.message });
-            if (e.code === 404 && request.method === 'DELETE') return emptyResponse(request, 204);
-            if (e.code === 404) return jsonResponse(request, 404, { error: 'not found' });
-            if (e.code === 412) return jsonResponse(request, 412, { error: 'etag mismatch (conflict)' });
-            return fail(request, context, 'projectById ' + request.method, e);
-        }
-    }
+    handler: (request, context) => projectByIdHandler(request, context)
 });
+
+export async function projectByIdHandler(request, context) {
+    if (request.method === 'OPTIONS') return preflightResponse(request);
+    const id = request.params.id;
+    const container = getContainer();
+
+    // Jeder Zugriff auf Projektinhalte braucht ein gueltiges,
+    // projekt-gebundenes Token aus validate-password.
+    if (!requireToken(request, id)) {
+        return jsonResponse(request, 401, { error: 'unauthorized' });
+    }
+
+    try {
+        if (request.method === 'GET') {
+            const { resource } = await container.item(id, TEAM_ID).read();
+            if (!resource || resource.deletedAt) {
+                return jsonResponse(request, 404, { error: 'not found' });
+            }
+            const overlay = await loadOverlay(container, id);
+            // ETag mitgeben, damit der Client ihn beim PUT zurueckschicken kann.
+            const res = jsonResponse(request, 200, sanitizeProject(resource, overlay));
+            res.headers.ETag = resource._etag;
+            return res;
+        }
+
+        if (request.method === 'PUT') {
+            const body = await readJsonBody(request);
+            validateProjectFields(body);
+
+            const ifMatch = request.headers.get('if-match');
+            if (!ifMatch) {
+                return jsonResponse(request, 428, {
+                    error: 'If-Match header required — GET the project first and echo its ETag'
+                });
+            }
+
+            const { resource: existing } = await container.item(id, TEAM_ID).read();
+            if (!existing || existing.deletedAt) {
+                return jsonResponse(request, 404, { error: 'not found' });
+            }
+
+            guardAgainstWipe(body, existing);
+
+            const next = {
+                ...existing,
+                name:        body.name        != null ? String(body.name)  : existing.name,
+                template:    body.template    != null ? body.template      : existing.template,
+                users:       body.users       != null ? body.users         : existing.users,
+                evaluations: body.evaluations != null ? body.evaluations   : existing.evaluations,
+                updatedAt:   Date.now()
+            };
+
+            // Passwort nur anfassen, wenn es explizit mitgeschickt wurde —
+            // und dann immer gehasht ablegen.
+            if (body.password !== undefined) {
+                next.password = body.password ? hashPassword(body.password) : null;
+            }
+
+            const { resource } = await container.items.upsert(next, {
+                accessCondition: { type: 'IfMatch', condition: ifMatch }
+            });
+
+            // Alter Client hat die ganze Liste geschickt: echte Aenderungen
+            // an Paaren, die schon einzeln gespeichert sind, nachziehen.
+            let overlay = await loadOverlay(container, id);
+            if (Array.isArray(body.evaluations)) {
+                const synced = await syncLegacyWrite(
+                    container, id, existing.evaluations || [], body.evaluations, overlay);
+                if (synced.length > 0) overlay = await loadOverlay(container, id);
+            }
+            audit(context, request, 'project.update', {
+                project: id,
+                users: String((resource.users || []).length),
+                passwordChanged: body.password !== undefined ? 'yes' : 'no'
+            });
+            const res = jsonResponse(request, 200, sanitizeProject(resource, overlay));
+            res.headers.ETag = resource._etag;
+            return res;
+        }
+
+        if (request.method === 'DELETE') {
+            // Soft-Delete: das Dokument bleibt erhalten und faellt nur aus
+            // der Liste. Zusammen mit Cosmos Continuous Backup (7 Tage
+            // Point-in-Time-Restore) gibt es damit zwei unabhaengige Wege
+            // zurueck.
+            const { resource: existing } = await container.item(id, TEAM_ID).read();
+            if (!existing || existing.deletedAt) return emptyResponse(request, 204);
+            await container.items.upsert({
+                ...existing,
+                deletedAt: Date.now(),
+                updatedAt: Date.now()
+            });
+            audit(context, request, 'project.delete', { project: id, name: existing.name });
+            return emptyResponse(request, 204);
+        }
+
+        return jsonResponse(request, 405, { error: 'method not allowed' });
+    } catch (e) {
+        if (e instanceof ValidationError) return jsonResponse(request, 400, { error: e.message });
+        if (e.code === 404 && request.method === 'DELETE') return emptyResponse(request, 204);
+        if (e.code === 404) return jsonResponse(request, 404, { error: 'not found' });
+        if (e.code === 412) return jsonResponse(request, 412, { error: 'etag mismatch (conflict)' });
+        return fail(request, context, 'projectById ' + request.method, e);
+    }
+}
+
+// ── projects/{id}/evaluations — PUT ────────────────────────────────────────
+// Speichert nur die geaenderten Bewertungen, jede als eigenes Dokument.
+// Body: { set: Evaluation[], remove: [{ evaluatorId, evaluatedUserId }] }
+// Kein If-Match: verschiedene Paare liegen in verschiedenen Dokumenten und
+// koennen sich nicht mehr gegenseitig ueberschreiben.
+app.http('projectEvaluations', {
+    methods: ['PUT', 'OPTIONS'],
+    route: 'projects/{id}/evaluations',
+    authLevel: 'anonymous',
+    handler: evaluationsHandler
+});
+
+export async function evaluationsHandler(request, context) {
+    if (request.method === 'OPTIONS') return preflightResponse(request);
+    const id = request.params.id;
+    if (!requireToken(request, id)) {
+        return jsonResponse(request, 401, { error: 'unauthorized' });
+    }
+    const container = getContainer();
+    try {
+        if (request.method !== 'PUT') return jsonResponse(request, 405, { error: 'method not allowed' });
+        const changes = validateEvaluationChanges(await readJsonBody(request));
+
+        const { resource: project } = await container.item(id, TEAM_ID).read();
+        if (!project || project.deletedAt) {
+            return jsonResponse(request, 404, { error: 'not found' });
+        }
+
+        const before = await loadOverlay(container, id);
+        await applyEvaluationChanges(container, id, changes, before);
+        audit(context, request, 'evaluations.update', {
+            project: id,
+            set: String(changes.set.length),
+            removed: String(changes.remove.length)
+        });
+
+        // Frischer Gesamtstand zurueck — inkl. dem, was andere gespeichert haben.
+        const overlay = await loadOverlay(container, id);
+        return jsonResponse(request, 200, {
+            evaluations: mergeEvaluations(project.evaluations || [], overlay)
+        });
+    } catch (e) {
+        if (e instanceof ValidationError) return jsonResponse(request, 400, { error: e.message });
+        if (e.code === 404) return jsonResponse(request, 404, { error: 'not found' });
+        return fail(request, context, 'projectEvaluations ' + request.method, e);
+    }
+}
 
 // ── Password validate → Token ──────────────────────────────────────────────
 app.http('validatePassword', {

@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "func start",
-    "test": "echo \"no tests yet\" && exit 0"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@azure/cosmos": "^4.1.1",
