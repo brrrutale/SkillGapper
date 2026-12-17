@@ -8,14 +8,17 @@
 #   `develop` deployt bewusst NICHT automatisch: dort landen auch
 #   halbfertige Sachen (z. B. offene PRs nach dem Merge).
 #
-# Zugangsdaten nie ins Repo. Unter Settings → Secrets and variables → Actions:
-#   Secrets:   FTP_SERVER, FTP_USERNAME, FTP_PASSWORD
-#   Variables: FTP_SERVER_DIR  (Zielordner auf dem FTP, endet mit "/")
-#              FTP_PROTOCOL    (optional: ftp | ftps | ftps-legacy, Default ftps)
-#              FTP_PORT        (optional, Default 21)
+# Gleicher Aufbau wie im pricetagger-Repo. Zugangsdaten liegen NUR als
+# Secrets im GitHub-Environment `ftp-produktion` (write-only). Setzen:
+#   gh secret set FTP_SERVER   --env ftp-produktion
+#   gh secret set FTP_USERNAME --env ftp-produktion
+#   gh secret set FTP_PASSWORD --env ftp-produktion
+#   gh variable set FTP_SERVER_DIR --env ftp-produktion --body '/…/SkillGapper/'
+#   gh variable set FTP_PROTOCOL   --env ftp-produktion --body ftps   # optional, Default ftps
 #
 # Die Dateinamen sind fix (vite.config.ts), es wird also nur überschrieben.
-# Gelöscht wird auf dem Server nichts. Akamai cached ~20 min.
+# Die Action löscht nur, was SIE selbst hochgeladen hat (.ftp-deploy-sync-state.json);
+# Dateien, die schon vorher auf dem FTP lagen, fasst sie nie an. Akamai cached ~20 min.
 name: Deploy Frontend (FTP)
 
 on:
@@ -40,6 +43,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: ftp-produktion
     permissions:
       contents: read
     steps:
@@ -61,14 +65,24 @@ jobs:
       - name: Build
         run: npm run build
 
+      # Ohne Zielordner würde die Action ins FTP-Root schreiben.
+      - name: Zielordner prüfen
+        env:
+          SERVER_DIR: ${{ vars.FTP_SERVER_DIR }}
+        run: |
+          case "$SERVER_DIR" in
+            */SkillGapper/) echo "Ziel: $SERVER_DIR" ;;
+            *) echo "::error::FTP_SERVER_DIR muss gesetzt sein und auf /SkillGapper/ enden (ist: '$SERVER_DIR')"; exit 1 ;;
+          esac
+
       - name: Upload per FTP
-        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        # v4.4.0, auf den Commit gepinnt: die Action bekommt das FTP-Passwort.
+        uses: SamKirkland/FTP-Deploy-Action@110f9186c050f71550953127052e77650219c287
         with:
           server:     ${{ secrets.FTP_SERVER }}
           username:   ${{ secrets.FTP_USERNAME }}
           password:   ${{ secrets.FTP_PASSWORD }}
           protocol:   ${{ vars.FTP_PROTOCOL || 'ftps' }}
-          port:       ${{ vars.FTP_PORT || 21 }}
           local-dir:  ./dist/
           server-dir: ${{ vars.FTP_SERVER_DIR }}
           dry-run:    ${{ inputs.dry_run || false }}
