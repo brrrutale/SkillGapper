@@ -23,9 +23,7 @@ name: Deploy Frontend (FTP)
 
 on:
   push:
-    # main = echter Upload. Der Branch hier drunter nur zum Testen:
-    # ausserhalb von main ist es IMMER ein Probelauf (siehe dry-run unten).
-    branches: [main, claude/project-thread-k7pz5w]
+    branches: [main]
     paths-ignore:
       - 'azure-functions/**'
       - '.github/workflows/deploy-functions.yml'
