@@ -1,0 +1,113 @@
+# Auto-Deploy des Frontends per FTP nach
+#   https://www.galaxus.ch/MWS/Release/Crea/SkillGapper/
+#
+# Wann läuft er?
+#   - automatisch bei jedem Push auf `main` (= was live gehen soll)
+#   - von Hand im Actions-Tab ("Run workflow"), mit Branch-Auswahl
+#     und optionalem Probelauf (dry run = nichts wird hochgeladen)
+#   `develop` deployt bewusst NICHT automatisch: dort landen auch
+#   halbfertige Sachen (z. B. offene PRs nach dem Merge).
+#
+# Gleicher Aufbau wie im pricetagger-Repo. Zugangsdaten liegen NUR als
+# Secrets im GitHub-Environment `ftp-produktion` (write-only). Setzen:
+#   gh secret set FTP_SERVER   --env ftp-produktion
+#   gh secret set FTP_USERNAME --env ftp-produktion
+#   gh secret set FTP_PASSWORD --env ftp-produktion
+#   gh variable set FTP_SERVER_DIR --env ftp-produktion --body '/…/SkillGapper/'
+#   gh variable set FTP_PROTOCOL   --env ftp-produktion --body ftps   # optional, Default ftps
+#
+# Die Dateinamen sind fix (vite.config.ts), es wird also nur überschrieben.
+# Die Action löscht nur, was SIE selbst hochgeladen hat (.ftp-deploy-sync-state.json);
+# Dateien, die schon vorher auf dem FTP lagen, fasst sie nie an. Akamai cached ~20 min.
+name: Deploy Frontend (FTP)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'azure-functions/**'
+      - '.github/workflows/deploy-functions.yml'
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Probelauf: nur anzeigen, was hochgeladen würde'
+        type: boolean
+        default: false
+
+# Nie zwei Uploads gleichzeitig.
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ftp-produktion
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Modus anzeigen
+        run: |
+          if [ "${{ github.ref != 'refs/heads/main' || inputs.dry_run == true }}" = "true" ]; then
+            echo "::notice::PROBELAUF – es wird nichts hochgeladen"
+          else
+            echo "::notice::ECHTER UPLOAD von ${{ github.ref_name }}"
+          fi
+
+      # Ohne Zielordner würde die Action ins FTP-Root schreiben.
+      - name: Zielordner prüfen
+        env:
+          SERVER_DIR: ${{ vars.FTP_SERVER_DIR }}
+        run: |
+          case "$SERVER_DIR" in
+            */SkillGapper/) echo "Ziel: $SERVER_DIR" ;;
+            *) echo "::error::FTP_SERVER_DIR muss gesetzt sein und auf /SkillGapper/ enden (ist: '$SERVER_DIR')"; exit 1 ;;
+          esac
+
+      # Prüft FTP_SERVER, ohne den Wert zu zeigen: nur Ja/Nein-Antworten.
+      - name: FTP-Server prüfen
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+        run: |
+          fehler=0
+          [ -z "$FTP_SERVER" ] && { echo "::error::FTP_SERVER ist leer"; exit 1; }
+          case "$FTP_SERVER" in *://*) echo "::error::FTP_SERVER enthält ein Protokoll (z. B. ftp://). Nur den Hostnamen eintragen."; fehler=1;; esac
+          case "$FTP_SERVER" in */*) echo "::error::FTP_SERVER enthält einen Schrägstrich/Pfad. Nur den Hostnamen eintragen."; fehler=1;; esac
+          if printf '%s' "$FTP_SERVER" | grep -q '[[:space:]]'; then echo "::error::FTP_SERVER enthält Leerzeichen oder Zeilenumbruch."; fehler=1; fi
+          case "$FTP_SERVER" in *:[0-9]*) echo "::error::FTP_SERVER enthält einen Port (:21). Nur den Hostnamen eintragen."; fehler=1;; esac
+          echo "Länge: ${#FTP_SERVER} Zeichen, Punkte: $(printf '%s' "$FTP_SERVER" | tr -cd . | wc -c)"
+          if getent hosts "$FTP_SERVER" >/dev/null; then echo "DNS: Name wird aufgelöst"; else echo "::error::DNS: Name wird im Internet nicht gefunden"; fehler=1; fi
+          exit $fehler
+
+      - name: Upload per FTP
+        # v4.4.0, auf den Commit gepinnt: die Action bekommt das FTP-Passwort.
+        uses: SamKirkland/FTP-Deploy-Action@110f9186c050f71550953127052e77650219c287
+        with:
+          server:     ${{ secrets.FTP_SERVER }}
+          username:   ${{ secrets.FTP_USERNAME }}
+          password:   ${{ secrets.FTP_PASSWORD }}
+          protocol:   ${{ vars.FTP_PROTOCOL || 'ftps' }}
+          local-dir:  ./dist/
+          server-dir: ${{ vars.FTP_SERVER_DIR }}
+          # Hochgeladen wird nur von main. Jeder andere Branch: Probelauf.
+          dry-run:    ${{ github.ref != 'refs/heads/main' || inputs.dry_run == true }}
+          dangerous-clean-slate: false
