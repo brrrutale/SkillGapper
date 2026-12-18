@@ -51,7 +51,11 @@ Die Cosmos-Account ist im **Free Tier** (1000 RU/s + 25 GB shared). vdlTags und 
 
 Push auf `main` oder `develop` triggert die GitHub Action [`.github/workflows/deploy-functions.yml`](.github/workflows/deploy-functions.yml) sobald `azure-functions/**` sich ändert. Sie deployed automatisch zu `skillgapper-api`.
 
-Frontend deployst du wie du willst (statisches Hosting). Der `<base>`-Tag in `index.html` wird per Inline-Script dynamisch gesetzt, sodass die App auch in Unterverzeichnissen läuft.
+**Frontend:** Push auf `main` triggert [`.github/workflows/deploy-frontend.yml`](.github/workflows/deploy-frontend.yml): Tests, Build, dann FTPS-Upload von `dist/` nach `https://www.galaxus.ch/MWS/Release/Crea/SkillGapper/` (Akamai cached ~20 min). `develop` deployt bewusst nicht. Von Hand: Actions → „Deploy Frontend (FTP)“ → Run workflow, mit Häkchen „dry_run“ nur anzeigen. Ausserhalb von `main` ist es immer ein Probelauf.
+
+Zugangsdaten liegen nur im GitHub-Environment `ftp-produktion`: Secrets `FTP_SERVER` (nur Hostname, ohne `ftp://`), `FTP_USERNAME`, `FTP_PASSWORD`; Variable `FTP_SERVER_DIR` (`/Galaxus/Release/Crea/SkillGapper/`).
+
+Der `<base>`-Tag in `index.html` wird per Inline-Script dynamisch gesetzt, sodass die App auch in Unterverzeichnissen läuft.
 
 ## Projektstruktur
 
