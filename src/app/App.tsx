@@ -1,12 +1,13 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip } from 'recharts';
 import { Plus, Trash2, Users, Settings, BarChart3, X, GripVertical, CheckCircle2, FolderOpen, ChevronDown, Info, Download, ClipboardList } from 'lucide-react';
 import { DndProvider, useDrag, useDrop } from 'react-dnd';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import { ProjectSelector } from './components/ProjectSelector';
+import { applyLocalChanges, evaluationKey, pruneToProject } from '@/lib/evaluationMerge';
 import jsPDF from 'jspdf';
 import 'svg2pdf.js';
-import { dataProvider, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel } from '@/lib/dataProvider';
+import { dataProvider, clearAllTokens, UnauthorizedError, type Project, type User, type Skill, type Evaluation, type Template, type RatingLevel } from '@/lib/dataProvider';
 
 // SVG Pfad für das Chart-Icon (war vorher in Figma-Import)
 const svgPaths = {
@@ -162,6 +163,7 @@ const COLORS = [
 export default function App() {
   const [currentProject, setCurrentProject] = useState<Project | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsLoadError, setProjectsLoadError] = useState(false);
   const [activeTab, setActiveTab] = useState<'evaluation' | 'results' | 'export'>('evaluation');
   const [showSettings, setShowSettings] = useState(false);
   const [resultsView, setResultsView] = useState<'individual' | 'global'>('individual');
@@ -184,7 +186,7 @@ export default function App() {
   const [currentEvaluatedId, setCurrentEvaluatedId] = useState<string | null>(null);
   const [hoveredRadarName, setHoveredRadarName] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [evaluationSaveStatus, setEvaluationSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [evaluationSaveStatus, setEvaluationSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error' | 'unauthorized'>('idle');
   const [isOnline, setIsOnline] = useState(true);
   const [showLegend, setShowLegend] = useState(false);
   const [isEvaluationCenterCollapsed, setIsEvaluationCenterCollapsed] = useState(false);
@@ -200,6 +202,9 @@ export default function App() {
   const templateRef = useRef(template);
   const usersRef = useRef(users);
   const evaluationsRef = useRef(evaluations);
+  // Bewertungen (Bewerter→Bewertete), die in diesem Browser seit dem letzten
+  // Speichern geaendert wurden. Nur diese gehen beim Speichern an den Server.
+  const dirtyEvaluationKeysRef = useRef<Set<string>>(new Set());
 
   // Keep refs in sync with state
   useEffect(() => {
@@ -248,12 +253,13 @@ export default function App() {
   }, [saveStatus]);
 
   // Load projects on mount and restore last session
-  useEffect(() => {
-    const loadProjects = async () => {
+  const loadProjects = useCallback(async (restoreSession: boolean) => {
       try {
         const projectsData = await dataProvider.getProjects();
         setProjects(projectsData);
+        setProjectsLoadError(false);
         setIsOnline(true);
+        if (!restoreSession) return;
 
         // Restore last selected project from localStorage
         const lastProjectId = localStorage.getItem('lastSelectedProjectId');
@@ -261,15 +267,13 @@ export default function App() {
 
         if (lastProjectId) {
           const lastProject = projectsData.find(p => p.id === lastProjectId);
-          if (lastProject) {
-            // Check if project has password protection
-            if (lastProject.hasPassword) {
-              // Don't auto-restore password-protected projects
-              console.log('Last project is password protected, showing project selector');
-            } else {
-              setCurrentProject(lastProject);
-              console.log('Restored last session:', lastProject.name);
-            }
+          // Passwortgeschützte Projekte werden nie automatisch geöffnet —
+          // dafür muss der Nutzer durch den Dialog. Für ungeschützte holen
+          // wir vorher das Zugriffs-Token, sonst laufen alle Folge-Requests
+          // in einen 401.
+          if (lastProject && !lastProject.hasPassword) {
+            const ok = await dataProvider.validatePassword(lastProject.id, '');
+            if (ok) setCurrentProject(lastProject);
           }
         }
 
@@ -277,14 +281,19 @@ export default function App() {
           setActiveTab(lastTab);
         }
       } catch (error) {
-        console.log('Could not load projects, working in offline mode:', error);
+        // Nicht still eine leere Liste zeigen — das sah aus, als waeren alle
+        // Projekte geloescht. Die Auswahl zeigt stattdessen einen Fehler mit
+        // "Erneut versuchen".
+        console.log('Could not load projects:', error);
         setProjects([]);
+        setProjectsLoadError(true);
         setIsOnline(false);
       }
-    };
-
-    loadProjects();
   }, []);
+
+  useEffect(() => {
+    loadProjects(true);
+  }, [loadProjects]);
 
   // Save active tab to localStorage when it changes
   useEffect(() => {
@@ -378,6 +387,7 @@ export default function App() {
           setTemplate(finalTemplate);
           setUsers(usersData || []);
           setEvaluations(evaluationsData || []);
+          dirtyEvaluationKeysRef.current = new Set();
           console.log('✅ Loaded from server - Template:', finalTemplate.skills?.length || 0, 'skills, Users:', usersData?.length || 0, 'users');
 
           // Restore session state from localStorage (scoped per project)
@@ -618,42 +628,66 @@ export default function App() {
   // }, [isOnline, currentProject, showSettings]);
 
   // Project management functions
-  const handleCreateProject = async (name: string, password?: string) => {
-    try {
-      const newProject = await dataProvider.createProject(name, password);
-      setProjects([...projects, newProject]);
-      setCurrentProject(newProject);
-    } catch (error) {
-      console.error('Error creating project:', error);
-      // Offline mode - create locally
-      const localProject: Project = {
-        id: Date.now().toString(),
-        name,
-        createdAt: new Date().toISOString()
-      };
-      setProjects([...projects, localProject]);
-      setCurrentProject(localProject);
-    }
+  /**
+   * Wirft bei Fehlern, damit die Auswahl sie anzeigen kann. Frueher wurde
+   * bei einem Fehler still ein "Offline-Projekt" nur im Browser angelegt:
+   * Es sah aus wie gespeichert, existierte auf dem Server aber nie und war
+   * nach dem Neuladen weg.
+   */
+  const handleCreateProject = async (name: string, password?: string): Promise<void> => {
+    const newProject = await dataProvider.createProject(name, password);
+    setProjects([...projects, newProject]);
+    setCurrentProject(newProject);
   };
 
-  const handleValidatePassword = async (projectId: string, password: string): Promise<boolean> => {
+  // Fehler bewusst nicht schlucken: "Passwort falsch" (false) und "Server
+  // nicht erreichbar" (Exception) muessen unterscheidbar bleiben.
+  const handleValidatePassword = (projectId: string, password: string): Promise<boolean> =>
+    dataProvider.validatePassword(projectId, password);
+
+  /**
+   * Projekt verlassen und alle projektbezogenen Spuren im Browser entfernen.
+   *
+   * Vorher blieben Projekt-ID, Evaluator/Evaluierter und ein vollständiger
+   * JSON-Snapshot der Bewertungen im localStorage liegen. Auf einem geteilten
+   * Rechner sah der nächste Nutzer damit die Daten des vorherigen.
+   */
+  const leaveProject = () => {
     try {
-      return await dataProvider.validatePassword(projectId, password);
-    } catch (error) {
-      console.error('Error validating password:', error);
-      return false;
-    }
+      const keys = Object.keys(localStorage);
+      for (const k of keys) {
+        if (
+          k === 'lastSelectedProjectId' ||
+          k.startsWith('lastEvaluatorId:') ||
+          k.startsWith('lastEvaluatedId:') ||
+          k.startsWith('project:')
+        ) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch { /* Storage kann blockiert sein */ }
+    clearAllTokens();
+    setCurrentEvaluatorId(null);
+    setCurrentEvaluatedId(null);
+    setCurrentProject(null);
   };
 
-  const handleDeleteProject = async (projectId: string) => {
+  /**
+   * Gibt zurueck, ob geloescht wurde. Frueher wurde der Fehler nur in die
+   * Konsole geschrieben — die im Produktions-Build aber weggestrippt wird.
+   * Ein fehlgeschlagenes Loeschen sah dadurch aus wie ein erfolgreiches:
+   * Dialog zu, Projekt noch da.
+   */
+  const handleDeleteProject = async (projectId: string): Promise<boolean> => {
     try {
       await dataProvider.deleteProject(projectId);
       setProjects(projects.filter(p => p.id !== projectId));
       if (currentProject?.id === projectId) {
-        setCurrentProject(null);
+        leaveProject();
       }
-    } catch (error) {
-      console.error('Error deleting project:', error);
+      return true;
+    } catch {
+      return false;
     }
   };
 
@@ -676,11 +710,20 @@ export default function App() {
     console.log('📤 Saving', evaluations.length, 'evaluations');
 
     try {
-      await Promise.all([
-        dataProvider.saveTemplate(currentProject.id, template),
-        dataProvider.saveUsers(currentProject.id, users),
-        dataProvider.saveEvaluations(currentProject.id, evaluations)
-      ]);
+      // Nacheinander statt parallel: drei gleichzeitige PUTs auf dasselbe
+      // Dokument haben sich gegenseitig den ETag ungueltig gemacht.
+      await dataProvider.saveTemplate(currentProject.id, template);
+      await dataProvider.saveUsers(currentProject.id, users);
+      // Bewertungen nicht mehr als komplette lokale Liste schicken — das hat
+      // alles ueberschrieben, was andere seit dem Laden gespeichert hatten.
+      // Stattdessen den Serverstand nehmen, eigene Aenderungen darauf
+      // anwenden und Geloeschtes (Personen, Skills) entfernen.
+      const dirty = new Set(dirtyEvaluationKeysRef.current);
+      const saved = await dataProvider.updateEvaluations(currentProject.id, current =>
+        pruneToProject(applyLocalChanges(current, evaluationsRef.current, dirty), users, template)
+      );
+      dirty.forEach(k => dirtyEvaluationKeysRef.current.delete(k));
+      setEvaluations(prev => applyLocalChanges(saved, prev, dirtyEvaluationKeysRef.current));
       console.log('✅ All data saved successfully to database');
       setSaveStatus('saved');
     } catch (error) {
@@ -697,22 +740,38 @@ export default function App() {
     console.log(`💾 Saving evaluation: ${currentEvaluatorId} → ${currentEvaluatedId}`);
 
     try {
-      // Save all evaluations to server
-      await dataProvider.saveEvaluations(currentProject.id, evaluations);
-
-      // Also backup to localStorage
-      const localStorageKey = `project:${currentProject.id}:backup`;
+      // Save all evaluations to server.
+      // Kein localStorage-Backup mehr: der Schreibpfad legte einen vollen
+      // JSON-Snapshot aller Bewertungen ab, der Lesepfad hat ihn nie
+      // zurückgespielt. Auf einem geteilten Rechner blieben damit fremde
+      // Personendaten liegen. Die Absicherung übernimmt jetzt Cosmos
+      // Continuous Backup (7 Tage Point-in-Time-Restore).
+      //
+      // Nicht mehr die komplette lokale Liste schicken: die stammte vom
+      // Zeitpunkt des Ladens und hat beim Speichern alle Bewertungen
+      // ueberschrieben, die andere inzwischen gespeichert hatten. Jetzt
+      // gehen nur die hier geaenderten Bewertungen auf den aktuellen
+      // Serverstand.
+      const dirty = new Set(dirtyEvaluationKeysRef.current);
+      const project = currentProject;
+      const save = () => dataProvider.updateEvaluations(project.id, current =>
+        applyLocalChanges(current, evaluationsRef.current, dirty)
+      );
+      let saved: Evaluation[];
       try {
-        const existingBackup = localStorage.getItem(localStorageKey);
-        const backup = existingBackup ? JSON.parse(existingBackup) : {};
-        backup.evaluations = evaluations;
-        backup.timestamp = Date.now();
-        localStorage.setItem(localStorageKey, JSON.stringify(backup));
+        saved = await save();
       } catch (e) {
-        console.error('Failed to backup to localStorage:', e);
+        // Das Token gilt 8h. Bei Projekten ohne Passwort still ein neues
+        // holen und nochmals speichern, statt die Bewertung zu verlieren.
+        if (!(e instanceof UnauthorizedError) || project.hasPassword) throw e;
+        if (!(await dataProvider.validatePassword(project.id, ''))) throw e;
+        saved = await save();
       }
+      dirty.forEach(k => dirtyEvaluationKeysRef.current.delete(k));
+      // Serverstand uebernehmen (inkl. Bewertungen anderer), aber was hier
+      // waehrend des Speicherns schon wieder geaendert wurde, behalten.
+      setEvaluations(prev => applyLocalChanges(saved, prev, dirtyEvaluationKeysRef.current));
 
-      console.log('✅ Evaluation saved successfully');
       setEvaluationSaveStatus('saved');
 
       // Reset to idle after 2 seconds
@@ -721,30 +780,9 @@ export default function App() {
       }, 2000);
     } catch (error) {
       console.error('❌ Error saving evaluation:', error);
-      setEvaluationSaveStatus('idle');
-    }
-  };
-
-  // Debug function to check what's in database
-  const debugCheckDatabase = async () => {
-    if (!currentProject) return;
-
-    console.log('🔍 === DATABASE DEBUG CHECK ===');
-    try {
-      const [templateData, usersData, evaluationsData] = await Promise.all([
-        dataProvider.getTemplate(currentProject.id),
-        dataProvider.getUsers(currentProject.id),
-        dataProvider.getEvaluations(currentProject.id)
-      ]);
-
-      console.log('📋 Template in DB:', templateData);
-      console.log('👥 Users in DB:', usersData);
-      console.log('📊 Evaluations in DB:', evaluationsData);
-
-      alert(`Database Status:\n\nTemplate: ${templateData?.skills?.length || 0} skills\nUsers: ${usersData.length} users\nEvaluations: ${evaluationsData.length} evaluations\n\nCheck console for details.`);
-    } catch (error) {
-      console.error('❌ Error checking database:', error);
-      alert('Fehler beim Abrufen der Datenbankdaten!');
+      // Frueher stand hier 'idle': der Knopf sprang still zurueck und ein
+      // fehlgeschlagenes Speichern sah aus wie ein erfolgreiches.
+      setEvaluationSaveStatus(error instanceof UnauthorizedError ? 'unauthorized' : 'error');
     }
   };
 
@@ -758,6 +796,8 @@ export default function App() {
         onDeleteProject={handleDeleteProject}
         onUpdateProject={handleUpdateProject}
         onValidatePassword={handleValidatePassword}
+        loadError={projectsLoadError}
+        onRetryLoad={() => loadProjects(false)}
       />
     );
   }
@@ -916,6 +956,10 @@ export default function App() {
     }, 5000);
 
     const existingEval = getEvaluation(evaluatorId, evaluatedUserId);
+    dirtyEvaluationKeysRef.current.add(evaluationKey(evaluatorId, evaluatedUserId));
+    if (evaluationSaveStatus === 'error' || evaluationSaveStatus === 'unauthorized') {
+      setEvaluationSaveStatus('idle');
+    }
 
     let updatedEvaluations: Evaluation[];
 
@@ -983,6 +1027,7 @@ export default function App() {
       const updatedEvaluations = evaluations.filter(
         e => !(e.evaluatorId === evaluatorId && e.evaluatedUserId === evaluatedUserId)
       );
+      dirtyEvaluationKeysRef.current.add(evaluationKey(evaluatorId, evaluatedUserId));
       setEvaluations(updatedEvaluations);
     }
   };
@@ -1368,7 +1413,7 @@ export default function App() {
           <div className="flex lg:w-[299px] h-full items-center gap-3 lg:gap-4 lg:px-6 shrink-0">
             <div className="flex flex-col gap-0.5 lg:gap-1 min-w-0">
               <button
-                onClick={() => setCurrentProject(null)}
+                onClick={leaveProject}
                 title="Zurück zu Projekten"
                 className="text-base lg:text-xl font-bold text-[#202020] leading-none truncate cursor-pointer hover:text-blue-600 transition text-left"
               >
@@ -1793,10 +1838,16 @@ export default function App() {
                   className={`flex items-center justify-center gap-2 px-6 py-3 text-white rounded-full transition disabled:cursor-not-allowed font-medium shadow-xl cursor-pointer ${
                     evaluationSaveStatus === 'saved'
                       ? 'bg-green-600 hover:bg-green-700'
-                      : 'bg-blue-600 hover:bg-blue-700 disabled:opacity-50'
+                      : evaluationSaveStatus === 'error' || evaluationSaveStatus === 'unauthorized'
+                        ? 'bg-red-600 hover:bg-red-700'
+                        : 'bg-blue-600 hover:bg-blue-700 disabled:opacity-50'
                   }`}
                 >
-                  {evaluationSaveStatus === 'saving' ? (
+                  {evaluationSaveStatus === 'error' ? (
+                    <>Nicht gespeichert – nochmals versuchen</>
+                  ) : evaluationSaveStatus === 'unauthorized' ? (
+                    <>Sitzung abgelaufen – Projekt neu öffnen</>
+                  ) : evaluationSaveStatus === 'saving' ? (
                     <>
                       <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
                       Speichert...
@@ -2502,28 +2553,6 @@ export default function App() {
                 Wähle aus, welche Charts du exportieren möchtest.
               </p>
 
-              {/* Select All */}
-              <div className="border-b border-gray-200 pb-4 mb-4">
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={selectedUsersForExport.length === users.length && includeGlobalOverview}
-                    onChange={() => {
-                      const allSelected = selectedUsersForExport.length === users.length && includeGlobalOverview;
-                      if (allSelected) {
-                        setSelectedUsersForExport([]);
-                        setIncludeGlobalOverview(false);
-                      } else {
-                        setSelectedUsersForExport(users.map(u => u.id));
-                        setIncludeGlobalOverview(true);
-                      }
-                    }}
-                    className="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                  />
-                  <span className="font-medium">Alles auswählen</span>
-                </label>
-              </div>
-
               {/* Global Overview Option */}
               <div className="mb-6">
                 <h3 className="text-sm font-medium text-gray-700 mb-3">Übersicht</h3>
@@ -2534,16 +2563,25 @@ export default function App() {
                     onChange={() => setIncludeGlobalOverview(!includeGlobalOverview)}
                     className="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
                   />
-                  <div className="flex items-center gap-2">
-                    <BarChart3 className="w-5 h-5 text-gray-600" />
-                    <span className="font-medium">Globale Übersicht (alle User)</span>
-                  </div>
+                  <span className="font-medium">Globale Übersicht</span>
                 </label>
               </div>
 
               {/* Individual Users */}
               <div>
-                <h3 className="text-sm font-medium text-gray-700 mb-3">Einzelne User ({users.length})</h3>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-sm font-medium text-gray-700">Einzelne User ({users.length})</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allSelected = selectedUsersForExport.length === users.length;
+                      setSelectedUsersForExport(allSelected ? [] : users.map(u => u.id));
+                    }}
+                    className="text-sm font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                  >
+                    {selectedUsersForExport.length === users.length ? 'Alle abwählen' : 'Alle auswählen'}
+                  </button>
+                </div>
                 <div className="space-y-2">
                   {users.map(user => {
                     const evaluatorCount = evaluations.filter(e => e.evaluatedUserId === user.id).length;
