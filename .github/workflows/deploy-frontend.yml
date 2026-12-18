@@ -85,6 +85,21 @@ jobs:
             *) echo "::error::FTP_SERVER_DIR muss gesetzt sein und auf /SkillGapper/ enden (ist: '$SERVER_DIR')"; exit 1 ;;
           esac
 
+      # Prüft FTP_SERVER, ohne den Wert zu zeigen: nur Ja/Nein-Antworten.
+      - name: FTP-Server prüfen
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+        run: |
+          fehler=0
+          [ -z "$FTP_SERVER" ] && { echo "::error::FTP_SERVER ist leer"; exit 1; }
+          case "$FTP_SERVER" in *://*) echo "::error::FTP_SERVER enthält ein Protokoll (z. B. ftp://). Nur den Hostnamen eintragen."; fehler=1;; esac
+          case "$FTP_SERVER" in */*) echo "::error::FTP_SERVER enthält einen Schrägstrich/Pfad. Nur den Hostnamen eintragen."; fehler=1;; esac
+          if printf '%s' "$FTP_SERVER" | grep -q '[[:space:]]'; then echo "::error::FTP_SERVER enthält Leerzeichen oder Zeilenumbruch."; fehler=1; fi
+          case "$FTP_SERVER" in *:[0-9]*) echo "::error::FTP_SERVER enthält einen Port (:21). Nur den Hostnamen eintragen."; fehler=1;; esac
+          echo "Länge: ${#FTP_SERVER} Zeichen, Punkte: $(printf '%s' "$FTP_SERVER" | tr -cd . | wc -c)"
+          if getent hosts "$FTP_SERVER" >/dev/null; then echo "DNS: Name wird aufgelöst"; else echo "::error::DNS: Name wird im Internet nicht gefunden"; fehler=1; fi
+          exit $fehler
+
       - name: Upload per FTP
         # v4.4.0, auf den Commit gepinnt: die Action bekommt das FTP-Passwort.
         uses: SamKirkland/FTP-Deploy-Action@110f9186c050f71550953127052e77650219c287
