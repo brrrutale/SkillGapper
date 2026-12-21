@@ -1,4 +1,7 @@
-import type { DataProvider, Project, User, Evaluation, Template, Skill } from './types';
+import type {
+  DataProvider, Project, User, Evaluation, Template, Skill,
+  HistoryPage, HistorySnapshot, RestoreRequest, RestoreResult
+} from './types';
 import { diffEvaluations } from '../evaluationMerge';
 
 export interface AzureConfig {
@@ -359,6 +362,31 @@ export function createAzureProvider(config: AzureConfig): DataProvider {
         if (status === 404 || status === 405) return updateEvaluationsLegacy(projectId, mutate);
         throw e;
       }
+    },
+
+    // ===== VERSIONSVERLAUF =====
+
+    async getHistory(projectId, opts = {}): Promise<HistoryPage> {
+      const q = new URLSearchParams();
+      if (opts.limit) q.set('limit', String(opts.limit));
+      if (opts.cursor) q.set('before', opts.cursor);
+      const qs = q.toString();
+      return call<HistoryPage>(`projects/${projectId}/history${qs ? `?${qs}` : ''}`, {}, { projectId });
+    },
+
+    async getHistorySnapshot(projectId, at): Promise<HistorySnapshot> {
+      return call<HistorySnapshot>(
+        `projects/${projectId}/history/snapshot?at=${encodeURIComponent(String(at))}`, {}, { projectId });
+    },
+
+    async restoreHistory(projectId, request: RestoreRequest): Promise<RestoreResult> {
+      const result = await call<RestoreResult>(`projects/${projectId}/history/restore`, {
+        method: 'POST',
+        body: JSON.stringify(request),
+      }, { projectId });
+      // Das Projekt-Dokument kann sich geaendert haben — alten ETag verwerfen.
+      if (result.project) etags.delete(projectId);
+      return result;
     },
   };
 }

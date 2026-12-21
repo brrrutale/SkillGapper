@@ -180,3 +180,25 @@ describe('updateEvaluations', () => {
     expect(putBody).toEqual({ evaluations: [], allowEmpty: true });
   });
 });
+
+describe('Versionsverlauf', () => {
+  it('ruft Verlauf, Zeitpunkt und Zurückholen mit Token auf den richtigen Pfaden auf', async () => {
+    sessionStorage.setItem('sg_token:p1', 'tok');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ entries: [], nextCursor: null, since: null }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ at: 5, since: null, evaluations: [], differences: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ restored: 1, evaluations: [] }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider();
+    await p.getHistory('p1', { cursor: 'c1', limit: 50 });
+    await p.getHistorySnapshot('p1', 5);
+    await p.restoreHistory('p1', { entryId: 'e1' });
+    const calls = fetchMock.mock.calls;
+    expect(calls[0][0]).toBe('https://api.example/api/projects/p1/history?limit=50&before=c1');
+    expect(calls[1][0]).toBe('https://api.example/api/projects/p1/history/snapshot?at=5');
+    expect(calls[2][0]).toBe('https://api.example/api/projects/p1/history/restore');
+    expect(calls[2][1].method).toBe('POST');
+    expect(JSON.parse(calls[2][1].body)).toEqual({ entryId: 'e1' });
+    expect(calls[2][1].headers.Authorization).toBe('Bearer tok');
+  });
+});
